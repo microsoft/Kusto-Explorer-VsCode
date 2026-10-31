@@ -26,8 +26,6 @@ public sealed class FeatureResult<T> where T : class
     /// </summary>
     public string? Error { get; }
 
-    public bool IsError => this.Error != null;
-
     public static FeatureResult<T> Success(T value) => new(value, null);
 
     public static FeatureResult<T> Failure(string error) => new(null, error);

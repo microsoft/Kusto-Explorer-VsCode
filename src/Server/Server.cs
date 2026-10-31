@@ -751,7 +751,7 @@ public class Server : LspServer, ILogger, ISettingSource, IStorage, IAuthenticat
                     var result = SignatureHelpFeatures.GetSignatureHelp(code, position - sectionStart, cancellationToken);
                     if (result.Error != null)
                     {
-                        var _ = this.SendWindowLogMessageAsync($"Signature help failed: {result.Error}", LSP.MessageType.Error);
+                        _ = this.SendWindowLogMessageAsync($"Signature help failed: {result.Error}", LSP.MessageType.Error);
                     }
                     else if (result.Value is { Signatures.Count: > 0 } info)
                     {
@@ -821,7 +821,7 @@ public class Server : LspServer, ILogger, ISettingSource, IStorage, IAuthenticat
                     var result = DocumentSymbolFeatures.GetDocumentSymbols(code, cancellationToken);
                     if (result.Error != null)
                     {
-                        var _ = this.SendWindowLogMessageAsync($"Document symbols failed: {result.Error}", LSP.MessageType.Error);
+                        _ = this.SendWindowLogMessageAsync($"Document symbols failed: {result.Error}", LSP.MessageType.Error);
                     }
                     else if (result.Value is { } infos)
                     {
