@@ -102,7 +102,7 @@ public static class SignatureHelpFeatures
     {
         Expression function = call;
         while (function.Parent is PathExpression path && path.Selector == function)
-            function = path.Expression;
+            function = path;
 
         if (function.Parent is not InvokeOperator invoke || invoke.Function != function)
             return null;

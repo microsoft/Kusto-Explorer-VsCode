@@ -115,6 +115,28 @@ public class SignatureHelpFeaturesTests
     }
 
     [TestMethod]
+    public void QualifiedInvokedFunction_ParametersAreOffsetByTheImplicitTabularArgument()
+    {
+        var function = new Kusto.Language.Symbols.FunctionSymbol("f", "(T: (a: long), x: long, y: long)", "{ T }");
+        var database = new Kusto.Language.Symbols.DatabaseSymbol("x", function);
+        var globals = GlobalState.Default
+            .WithCluster(new Kusto.Language.Symbols.ClusterSymbol("help.kusto.windows.net", database))
+            .WithDatabase(database);
+
+        foreach (var qualifier in new[] { "database('x').", "cluster('help.kusto.windows.net').database('x')." })
+        {
+            var (query, position) = ExtractPosition($"print a = 1 | invoke {qualifier}f(1, $2)");
+            var code = KustoCode.ParseAndAnalyze(query, globals);
+
+            var info = SignatureHelpFeatures.GetSignatureHelp(code, position, CancellationToken.None).Value;
+
+            Assert.IsNotNull(info);
+            Assert.AreEqual(1, info.Signatures.Count, qualifier);
+            Assert.AreEqual(2, info.ActiveParameter, qualifier);
+        }
+    }
+
+    [TestMethod]
     public void FunctionCalledDirectly_ParametersAreNotOffset()
     {
         const string call = TabularFirstFunction + "print f(datatable(a: long)[], ";
