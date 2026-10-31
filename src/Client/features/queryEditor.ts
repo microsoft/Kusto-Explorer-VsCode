@@ -216,6 +216,9 @@ export class QueryEditor {
                 return;
             }
 
+            const clientRequestId = createClientRequestId();
+            const run = this.queryRuns.start(clientRequestId, getQueryRangeKey(uri, resolvedRange));
+            queryRun = run;
             queryRunIndicator = await this.beginQueryRun(uri, resolvedRange);
 
             // Extract the query text from the document
@@ -224,15 +227,17 @@ export class QueryEditor {
                 resolvedRange.end.line, resolvedRange.end.character
             ));
 
-            // Get the document's connection (cluster/database)
-            const connection = await this.connections.getDocumentConnection(uri);
+            // Resolving the connection can take a server round trip; a run cancelled meanwhile is never sent.
+            const connectionOutcome = await this.queryRuns.whenCompletedOrCancelled(run, this.connections.getDocumentConnection(uri));
+            if (connectionOutcome.cancelled) {
+                this.showQueryCancelled();
+                return;
+            }
+            const connection = connectionOutcome.value;
 
             // Run the query via server.runQuery (text-based, returns ResultData)
             const executionStartedAt = new Date().toISOString();
             const startedAtMs = Date.now();
-            const clientRequestId = createClientRequestId();
-            const run = this.queryRuns.start(clientRequestId, queryRunIndicator.key);
-            queryRun = run;
             const outcome = await vscode.window.withProgress(
                 {
                     location: vscode.ProgressLocation.Window,
@@ -243,7 +248,7 @@ export class QueryEditor {
                     this.server.runQuery(queryText, connection?.cluster, connection?.database, true, undefined, clientRequestId))
             );
             if (outcome.cancelled) {
-                vscode.window.setStatusBarMessage('$(circle-slash) Kusto query cancelled', QUERY_CANCELLED_MESSAGE_MS);
+                this.showQueryCancelled();
                 return;
             }
             const runResult = outcome.value;
@@ -322,6 +327,10 @@ export class QueryEditor {
         if (errors.length > 0) {
             vscode.window.showWarningMessage(`The query was cancelled, but the cluster may still be running it: ${errors[0]}`);
         }
+    }
+
+    private showQueryCancelled(): void {
+        vscode.window.setStatusBarMessage('$(circle-slash) Kusto query cancelled', QUERY_CANCELLED_MESSAGE_MS);
     }
 
     private async beginQueryRun(uri: string, range: Range): Promise<QueryRunIndicator> {
