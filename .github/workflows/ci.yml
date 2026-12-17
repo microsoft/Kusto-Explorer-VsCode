@@ -93,9 +93,20 @@ jobs:
         run: npm run compile
         working-directory: src/Client
 
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish language server
+        run: npm run build-debug-server
+        working-directory: src/Client
+
       - name: Run integration tests
         run: xvfb-run -a npm run test:integration
         working-directory: src/Client
+        env:
+          KUSTO_REQUIRE_SERVER: '1'
 
   package-vsix:
     name: Build VSIX Package
