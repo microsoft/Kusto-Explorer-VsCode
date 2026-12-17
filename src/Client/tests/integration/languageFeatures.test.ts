@@ -189,7 +189,8 @@ suite('Language Features (real server) Integration Tests', () => {
 
     /**
      * Waits until the latest diagnostics published for the document, and those the editor shows, both
-     * satisfy the predicate, then checks nothing later changes them. Only publishes after the test last
+     * satisfy the predicate, then checks nothing changes them for QUIET_MS; a change after that is not
+     * seen. Only publishes after the test last
      * sent the document's connection, and after the publishes index `since` when given, count, so an
      * empty editor before the first publish, or a result from before a reopen, is not taken for the new one.
      */
@@ -584,7 +585,7 @@ suite('Language Features (real server) Integration Tests', () => {
         record['background:cleared'] = { firstRead, at: refreshed.at };
         // The server does not republish after a background refresh, so there may be no newer result to
         // wait for. This checks the diagnostics are unchanged once the refresh has run, not that the
-        // server re-evaluated the document; any publish after the refresh must agree.
+        // server re-evaluated the document; any publish within QUIET_MS after the refresh must agree.
         await sleep(QUIET_MS);
         const republished = publishes.slice(refreshed.publishIndex).filter(p => p.uri === uri.toString() && p.diagnostics);
         record['background:after'] = { republished: republished.map(p => p.diagnostics), diagnostics: diagnosticsOf(uri) };
