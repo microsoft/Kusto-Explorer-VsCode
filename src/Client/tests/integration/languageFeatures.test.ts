@@ -155,6 +155,8 @@ suite('Language Features (real server) Integration Tests', () => {
     const publishes: Publish[] = [];
     // Every text change to any open document, as "range text" pairs.
     const changes: { uri: string; at: number; edits: string[] }[] = [];
+    // Every completion result the language client handed to the editor, in arrival order.
+    const completions: { uri: string; at: number; labels: string[] }[] = [];
     // publishIndex is publishes.length at the write, so publishes.slice(publishIndex) came after it.
     const storeWrites: { key: string; at: number; isNull: boolean; publishIndex: number }[] = [];
     let storeOverride: ((key: string, value: unknown) => unknown) | undefined;
@@ -333,6 +335,15 @@ suite('Language Features (real server) Integration Tests', () => {
                 return prior ? prior(document, next) : next(document);
             });
         }
+        const provideCompletionItem = middleware.provideCompletionItem;
+        patch(middleware, 'provideCompletionItem', async (document, position, completionContext, token, next) => {
+            const result = await (provideCompletionItem
+                ? provideCompletionItem(document, position, completionContext, token, next)
+                : next(document, position, completionContext, token));
+            const items = Array.isArray(result) ? result : result?.items ?? [];
+            completions.push({ uri: document.uri.toString(), at: now(), labels: items.map(labelOf) });
+            return result;
+        });
 
         const globalState = context.globalState;
         const databases = ['Samples', 'Other', 'Volatile', 'Background'];
@@ -435,7 +446,7 @@ suite('Language Features (real server) Integration Tests', () => {
             () => {
                 const log = process.env.KUSTO_RUNTIME_LOG;
                 if (log) {
-                    fs.writeFileSync(log, JSON.stringify({ record, events, publishes, changes, storeWrites }, null, 2));
+                    fs.writeFileSync(log, JSON.stringify({ record, events, publishes, changes, completions, storeWrites }, null, 2));
                 }
             }
         ]);
@@ -465,13 +476,22 @@ suite('Language Features (real server) Integration Tests', () => {
         // Accepts through the suggest widget, so the editor picks the item and applies it, not the test.
         editor.selection = new vscode.Selection(position, position);
         const changesOf = (since: number) => changes.slice(since).filter(c => c.uri === uri.toString());
+        const offersState = (since: number) =>
+            completions.slice(since).some(c => c.uri === uri.toString() && c.labels.includes('State')) ? true : undefined;
         const before = changes.length;
+        const requested = completions.length;
         await vscode.commands.executeCommand('editor.action.triggerSuggest');
-        await sleep(1500);
-        await vscode.commands.executeCommand('acceptSelectedSuggestion');
-        const accepted = await waitUntil(
-            () => changesOf(before).find(c => c.edits.some(e => e.includes('State'))),
-            5000, 'the accepted completion');
+        // Whether the widget is showing is not observable through the API; the result the client handed
+        // it is. Wait for that, then accept until the edit arrives: until the widget renders the result,
+        // acceptSelectedSuggestion does nothing.
+        await waitUntil(() => offersState(requested), SETTLE_TIMEOUT_MS, 'a completion result offering State for the suggest widget');
+        const acceptBy = Date.now() + 5000;
+        let accepted: typeof changes[number] | undefined;
+        while (!(accepted = changesOf(before).find(c => c.edits.some(e => e.includes('State'))))) {
+            assert.ok(Date.now() < acceptBy, 'the suggest widget did not accept State within 5 s of receiving it');
+            await vscode.commands.executeCommand('acceptSelectedSuggestion');
+            await sleep(100);
+        }
         // When the server refreshes semantic tokens, the extension appends a space and then deletes it
         // (forceRefreshSemanticTokens), so read the text only after the document stops changing.
         await waitUntil(() => {
