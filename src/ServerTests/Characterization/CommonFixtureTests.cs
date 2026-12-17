@@ -50,7 +50,7 @@ public sealed class CommonFixtureTests
         var diagnostic = ((JArray)error["diagnostics"]!).Single();
         Assert.AreEqual(20, (int)diagnostic["range"]!["start"]!["character"]!);
         Assert.AreEqual(25, (int)diagnostic["range"]!["end"]!["character"]!);
-        Golden.Verify("common-stete", error["diagnostics"]);
+        Golden.VerifyDiagnostics("common-stete", error["diagnostics"]);
 
         var published = host.PublishCount(Uri);
         await host.ChangeAsync(Uri, "StormEvents | where State == \"TX\"", 2);

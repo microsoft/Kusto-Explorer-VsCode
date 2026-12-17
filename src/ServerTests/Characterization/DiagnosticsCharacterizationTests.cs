@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
 namespace Tests.Characterization;
 
 /// <summary>
@@ -12,18 +15,21 @@ public sealed class DiagnosticsCharacterizationTests
 {
     private const string Uri = "file:///c:/test/diagnostics.kql";
 
-    private static async Task VerifyAsync(string goldenName, string text)
+    private static async Task<JToken> PublishedAsync(string text)
     {
         await using var host = LspTestHost.Start();
         await host.OpenAsync(Uri, text);
         var publish = await host.WaitForDiagnosticsAsync(Uri);
         Assert.AreEqual(0, host.ErrorLogs.Count, string.Join("\n", host.ErrorLogs));
-        Golden.Verify(goldenName, publish["diagnostics"]);
+        return publish["diagnostics"]!;
     }
 
+    private static async Task VerifyAsync(string goldenName, string text) =>
+        Golden.VerifyDiagnostics(goldenName, await PublishedAsync(text));
+
     [TestMethod]
-    public Task ValidQuery() =>
-        VerifyAsync("diagnostics-valid", "StormEvents | where State == 'TEXAS' | take 10");
+    public async Task ValidQuery() =>
+        Assert.AreEqual("[]", (await PublishedAsync("StormEvents | where State == 'TEXAS' | take 10")).ToString(Formatting.None));
 
     [TestMethod]
     public Task SyntaxError() =>
@@ -64,6 +70,6 @@ public sealed class DiagnosticsCharacterizationTests
         var countBefore = host.PublishCount(Uri);
         await host.ChangeAsync(Uri, "StormEvents | where Bogus > 1", version: 2);
         var second = await host.WaitForDiagnosticsAsync(Uri, countBefore + 1);
-        Golden.Verify("diagnostics-after-edit", second["diagnostics"]);
+        Golden.VerifyDiagnostics("diagnostics-after-edit", second["diagnostics"]);
     }
 }

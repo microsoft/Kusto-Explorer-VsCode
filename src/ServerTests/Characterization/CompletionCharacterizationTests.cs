@@ -41,11 +41,11 @@ public sealed class CompletionCharacterizationTests
 
     [TestMethod]
     public async Task MidIdentifier() =>
-        Golden.Verify("completion-mid-identifier", await CompleteAtMarkerAsync("StormEvents | where Sta§"));
+        Golden.Verify("completion-where-columns", await CompleteAtMarkerAsync("StormEvents | where Sta§"));
 
     [TestMethod]
     public async Task AfterComma() =>
-        Golden.Verify("completion-after-comma", await CompleteAtMarkerAsync("StormEvents | project State, §"));
+        Golden.Verify("completion-scalar-expression", await CompleteAtMarkerAsync("StormEvents | project State, §"));
 
     [TestMethod]
     public async Task SpaceTrigger_Rejected() =>
@@ -53,15 +53,15 @@ public sealed class CompletionCharacterizationTests
 
     [TestMethod]
     public async Task SpaceTrigger_BeforeText_LastLine() =>
-        Golden.Verify("completion-space-before-text-last-line", await CompleteAtMarkerAsync("StormEvents | where §State == \"x\"", " "));
+        Golden.Verify("completion-scalar-expression", await CompleteAtMarkerAsync("StormEvents | where §State == \"x\"", " "));
 
     [TestMethod]
     public async Task SpaceTrigger_BeforeText_Rejected() =>
-        Golden.Verify("completion-space-before-text", await CompleteAtMarkerAsync("StormEvents | where §State == \"x\"\n| take 1", " "));
+        Assert.AreEqual("[]", (await CompleteAtMarkerAsync("StormEvents | where §State == \"x\"\n| take 1", " "))?.ToString(Formatting.None));
 
     [TestMethod]
     public async Task SpaceTrigger_AfterCommaBeforeCloseParen() =>
-        Golden.Verify("completion-space-after-comma-close", await CompleteAtMarkerAsync("StormEvents | summarize count() by bin(StartTime, §)\n| take 1", " "));
+        Golden.Verify("completion-scalar-expression", await CompleteAtMarkerAsync("StormEvents | summarize count() by bin(StartTime, §)\n| take 1", " "));
 
     [TestMethod]
     public async Task SpaceTrigger_AfterCommaBeforeText_Rejected() =>
@@ -69,11 +69,11 @@ public sealed class CompletionCharacterizationTests
 
     [TestMethod]
     public async Task EqualsTrigger() =>
-        Golden.Verify("completion-equals-trigger", await CompleteAtMarkerAsync("StormEvents | extend x =§", "="));
+        Assert.AreEqual("[]", (await CompleteAtMarkerAsync("StormEvents | extend x =§", "="))?.ToString(Formatting.None));
 
     [TestMethod]
     public async Task EqualsTrigger_AfterIdentifierBeforePipe() =>
-        Golden.Verify("completion-equals-trigger-accepted", await CompleteAtMarkerAsync("StormEvents | extend x=§ | take 1", "="));
+        Golden.Verify("completion-scalar-expression", await CompleteAtMarkerAsync("StormEvents | extend x=§ | take 1", "="));
 
     [TestMethod]
     public async Task DotTrigger_DatabaseMembers() =>
@@ -81,11 +81,11 @@ public sealed class CompletionCharacterizationTests
 
     [TestMethod]
     public async Task DotTrigger() =>
-        Golden.Verify("completion-dot-trigger", await CompleteAtMarkerAsync("T | extend y = d.§", "."));
+        Assert.AreEqual("[]", (await CompleteAtMarkerAsync("T | extend y = d.§", "."))?.ToString(Formatting.None));
 
     [TestMethod]
     public async Task OpenParenTrigger() =>
-        Golden.Verify("completion-paren-trigger", await CompleteAtMarkerAsync("StormEvents | summarize count() by bin(§", "("));
+        Golden.Verify("completion-scalar-expression", await CompleteAtMarkerAsync("StormEvents | summarize count() by bin(§", "("));
 
     [TestMethod]
     public async Task SecondBlock() =>
@@ -97,7 +97,7 @@ public sealed class CompletionCharacterizationTests
 
     [TestMethod]
     public async Task CrlfSecondLine() =>
-        Golden.Verify("completion-crlf", await CompleteAtMarkerAsync("StormEvents\r\n| where §"));
+        Golden.Verify("completion-where-columns", await CompleteAtMarkerAsync("StormEvents\r\n| where §"));
 
     [TestMethod]
     public async Task UnknownDocument_ReturnsNull()
