@@ -103,6 +103,8 @@ suite('Language Features (real server) Integration Tests', () => {
     const events: { uri: string; at: number; diagnostics: string[] }[] = [];
     // Every publishDiagnostics the language client handed to the editor, in arrival order.
     const publishes: Publish[] = [];
+    // Every text change to any open document, as "range text" pairs.
+    const changes: { uri: string; at: number; edits: string[] }[] = [];
     const storeWrites: { key: string; at: number; isNull: boolean }[] = [];
     let storeOverride: ((key: string, value: unknown) => unknown) | undefined;
     const restore: (() => Thenable<void> | void)[] = [];
@@ -302,6 +304,15 @@ suite('Language Features (real server) Integration Tests', () => {
         assert.strictEqual(samples?.tables?.[0]?.name, 'StormEvents', 'seeded schema was not visible to the server');
 
         workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kusto-lang-features-'));
+        disposables.push(vscode.workspace.onDidChangeTextDocument(e => {
+            if (e.contentChanges.length > 0) {
+                changes.push({
+                    uri: e.document.uri.toString(),
+                    at: now(),
+                    edits: e.contentChanges.map(c => `${describeRange(c.range)} ${JSON.stringify(c.text)}`)
+                });
+            }
+        }));
         disposables.push(vscode.languages.onDidChangeDiagnostics(e => {
             for (const uri of e.uris) {
                 events.push({ uri: uri.toString(), at: now(), diagnostics: diagnosticsOf(uri) });
@@ -322,7 +333,7 @@ suite('Language Features (real server) Integration Tests', () => {
         }
         const log = process.env.KUSTO_RUNTIME_LOG;
         if (log) {
-            fs.writeFileSync(log, JSON.stringify({ record, events, publishes, storeWrites }, null, 2));
+            fs.writeFileSync(log, JSON.stringify({ record, events, publishes, changes, storeWrites }, null, 2));
         }
     });
 
@@ -349,18 +360,26 @@ suite('Language Features (real server) Integration Tests', () => {
 
         // Accepts through the suggest widget, so the editor picks the item and applies it, not the test.
         editor.selection = new vscode.Selection(position, position);
+        const changesOf = (since: number) => changes.slice(since).filter(c => c.uri === uri.toString());
+        const before = changes.length;
         await vscode.commands.executeCommand('editor.action.triggerSuggest');
         await sleep(1500);
         await vscode.commands.executeCommand('acceptSelectedSuggestion');
-        const text = await waitUntil(
-            () => editor.document.getText() !== 'StormEvents | where Sta == "TX"' ? editor.document.getText() : undefined,
+        const accepted = await waitUntil(
+            () => changesOf(before).find(c => c.edits.some(e => e.includes('State'))),
             5000, 'the accepted completion');
-        await sleep(500);
+        // When the server refreshes semantic tokens, the extension appends a space and then deletes it
+        // (forceRefreshSemanticTokens), so read the text only after the document stops changing.
+        await waitUntil(() => {
+            const all = changesOf(before);
+            return now() - all[all.length - 1]!.at >= 500 ? true : undefined;
+        }, 5000, 'the document to stop changing');
         record['complete:accepted'] = {
+            edits: changesOf(before).map(c => c.edits),
             text: editor.document.getText(),
             caret: `${editor.selection.active.line}:${editor.selection.active.character}`
         };
-        assert.strictEqual(text, 'StormEvents | where State == "TX"');
+        assert.deepStrictEqual(accepted.edits, ['0:20-0:23 "State"']);
         assert.strictEqual(editor.document.getText(), 'StormEvents | where State == "TX"');
         assert.strictEqual(editor.selection.active.character, 25);
 
