@@ -1,0 +1,443 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+/*
+ * End-to-end diagnostics and completion through the real language server, as the editor
+ * receives them. Runs only when a server is published into ./server (npm run build-debug-server);
+ * otherwise the suite is skipped. If a server is published but does not start, the suite fails.
+ *
+ * Schema comes from seeded globalState for a cluster that has no registered connection, so the
+ * server never contacts a cluster. Set KUSTO_RUNTIME_LOG to a file path to record what the editor
+ * observed (diagnostic transitions, completion order, accepted text) for comparing server builds.
+ */
+
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import type { LanguageClient, Middleware } from 'vscode-languageclient/node';
+
+import type { IServer } from '../../features/server';
+import type { ConnectionManager } from '../../features/connectionManager';
+
+const CLUSTER = 'kustoexpfixture.kusto.windows.net';
+const DOCUMENT_CONNECTIONS_KEY = 'kusto.documentConnections';
+const UNCONNECTED = 'KS204@0:0-0:11#0 ';
+const QUIET_MS = 2000;
+const SETTLE_TIMEOUT_MS = 15000;
+
+const stormEvents = {
+    name: 'StormEvents',
+    columns: [{ name: 'State', type: 'string' }, { name: 'DamageProperty', type: 'long' }]
+};
+
+function databaseInfo(name: string, tables: unknown[]) {
+    return { name, alternateName: '', tables };
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function waitUntil<T>(probe: () => T | undefined, timeoutMs: number, what: string | (() => string)): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        const value = probe();
+        if (value !== undefined) {
+            return value;
+        }
+        if (Date.now() > deadline) {
+            throw new Error(`Timed out waiting for ${typeof what === 'string' ? what : what()}`);
+        }
+        await sleep(50);
+    }
+}
+
+function describeDiagnostic(d: vscode.Diagnostic): string {
+    const code = typeof d.code === 'object' ? d.code.value : d.code;
+    const r = d.range;
+    return `${code}@${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}#${d.severity} ${d.message}`;
+}
+
+function diagnosticsOf(uri: vscode.Uri): string[] {
+    return vscode.languages.getDiagnostics(uri).map(describeDiagnostic);
+}
+
+function labelOf(item: vscode.CompletionItem): string {
+    return typeof item.label === 'string' ? item.label : item.label.label;
+}
+
+function describeRange(range: vscode.CompletionItem['range']): unknown {
+    const fmt = (r: vscode.Range) => `${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}`;
+    if (!range) {
+        return null;
+    }
+    return range instanceof vscode.Range
+        ? fmt(range)
+        : { inserting: fmt(range.inserting), replacing: fmt(range.replacing) };
+}
+
+type Publish = {
+    uri: string;
+    at: number;
+    /** Absent for markers, which record when the test sent the connection or the client sent didOpen/didClose. */
+    diagnostics?: string[];
+    mark?: string;
+};
+
+const SENDING = 'connection sending: ';
+
+/** The only diagnostic is KS142 for the column name at 0:20. */
+const unknownColumn = (name: string) => (d: string[]) =>
+    d.length === 1 && d[0]!.startsWith(`KS142@0:20-0:${20 + name.length}#0 The name '${name}' `);
+const isStete = unknownColumn('Stete');
+
+suite('Language Features (real server) Integration Tests', () => {
+    let server: IServer;
+    let connectionManager: ConnectionManager;
+    let context: vscode.ExtensionContext;
+    let workDir: string;
+    let tornDown = false;
+    const record: Record<string, unknown> = {};
+    const events: { uri: string; at: number; diagnostics: string[] }[] = [];
+    // Every publishDiagnostics the language client handed to the editor, in arrival order.
+    const publishes: Publish[] = [];
+    const storeWrites: { key: string; at: number; isNull: boolean }[] = [];
+    let storeOverride: ((key: string, value: unknown) => unknown) | undefined;
+    const restore: (() => Thenable<void> | void)[] = [];
+    const disposables: vscode.Disposable[] = [];
+    const start = Date.now();
+    const now = () => Date.now() - start;
+
+    function eventsFor(uri: vscode.Uri) {
+        return events.filter(e => e.uri === uri.toString());
+    }
+
+    async function undoAll() {
+        for (const undo of restore.splice(0).reverse()) {
+            await undo();
+        }
+    }
+
+    /** Replaces a client middleware member until the suite ends. */
+    function patch<K extends keyof Middleware>(middleware: Middleware, name: K, value: Middleware[K]) {
+        const had = Object.prototype.hasOwnProperty.call(middleware, name);
+        const prior = middleware[name];
+        middleware[name] = value;
+        restore.push(() => {
+            if (had) {
+                middleware[name] = prior;
+            } else {
+                delete middleware[name];
+            }
+        });
+    }
+
+    /**
+     * Waits for the diagnostics to satisfy the predicate, then checks nothing later changes them.
+     * Only a result published after the test last sent the document's connection counts, so an
+     * empty editor before the first publish is not taken for a clean result.
+     */
+    async function settle(label: string, uri: vscode.Uri, expected: (d: string[]) => boolean): Promise<string[]> {
+        const before = eventsFor(uri).length;
+        const target = uri.toString();
+        const sending = publishes.map(p => p.uri === target && !!p.mark?.startsWith(SENDING)).lastIndexOf(true);
+        const settled = await waitUntil(
+            () => {
+                if (!publishes.slice(sending + 1).some(p => p.uri === target && p.diagnostics)) {
+                    return undefined;
+                }
+                const d = diagnosticsOf(uri);
+                return expected(d) ? d : undefined;
+            },
+            SETTLE_TIMEOUT_MS,
+            () => `${label} (last: ${JSON.stringify(diagnosticsOf(uri))})`);
+        const settledAt = eventsFor(uri).length;
+        await sleep(QUIET_MS);
+        const transitions = eventsFor(uri).slice(before).map(e => e.diagnostics);
+        const late = eventsFor(uri).slice(settledAt).map(e => e.diagnostics);
+        record[label] = { settled, transitions, late };
+        assert.ok(late.every(d => JSON.stringify(d) === JSON.stringify(settled)),
+            `${label}: diagnostics changed after settling on ${JSON.stringify(settled)}: ${JSON.stringify(late)}`);
+        assert.deepStrictEqual(diagnosticsOf(uri), settled);
+        return settled;
+    }
+
+    /**
+     * KS204 on StormEvents is the result without a connection. Records how many such publishes came
+     * before and after the test sent the connection, and asserts a connected result was published
+     * after the last open or connection send, and that none without the connection came after it.
+     * An earlier publish, such as the clear on close, does not count as connected.
+     */
+    function checkConnected(label: string, uri: vscode.Uri, since = 0) {
+        const list = publishes.slice(since).filter(p => p.uri === uri.toString());
+        const sent = list.findIndex(p => p.mark?.startsWith(SENDING));
+        const anchor = list.map(p => !!p.mark && (p.mark.startsWith(SENDING) || p.mark === 'client didOpen')).lastIndexOf(true);
+        const connected = list.findIndex((p, i) => i > anchor && p.diagnostics !== undefined && !p.diagnostics.some(d => d.startsWith(UNCONNECTED)));
+        const unconnected = list.flatMap((p, i) => p.diagnostics?.some(d => d.startsWith(UNCONNECTED)) ? [i] : []);
+        record[`${label}:unconnected`] = {
+            beforeConnectionSent: sent < 0 ? null : unconnected.filter(i => i < sent).length,
+            beforeConnected: connected < 0 ? null : unconnected.filter(i => i < connected && i > sent).length,
+            afterConnected: connected < 0 ? null : unconnected.filter(i => i > connected).length
+        };
+        assert.ok(anchor >= 0, `${label}: no open or connection send to check against`);
+        assert.ok(connected >= 0, `${label}: nothing was published with the connection`);
+        assert.deepStrictEqual(unconnected.filter(i => i > connected), [],
+            `${label}: a result without the connection was published after one with it`);
+    }
+
+    async function openKql(name: string, text: string, database: string) {
+        const file = path.join(workDir, name);
+        fs.writeFileSync(file, text);
+        const doc = await vscode.workspace.openTextDocument(file);
+        const editor = await vscode.window.showTextDocument(doc);
+        await connect(doc.uri, database);
+        return { doc, editor, uri: doc.uri };
+    }
+
+    async function connect(uri: vscode.Uri, database: string) {
+        publishes.push({ uri: uri.toString(), at: now(), mark: `${SENDING}${database}` });
+        await connectionManager.setDocumentConnection(uri.toString(), CLUSTER, database);
+        publishes.push({ uri: uri.toString(), at: now(), mark: `connection sent: ${database}` });
+    }
+
+    /** Closes and reopens the document as a language change does, and checks the client sent didClose and then didOpen. */
+    async function reopen(label: string, doc: vscode.TextDocument): Promise<vscode.TextDocument> {
+        const uri = doc.uri.toString();
+        const since = publishes.length;
+        const sent = () => publishes.slice(since).filter(p => p.uri === uri && p.mark?.startsWith('client '));
+        const plain = await vscode.languages.setTextDocumentLanguage(doc, 'plaintext');
+        const reopened = await vscode.languages.setTextDocumentLanguage(plain, 'kusto');
+        await waitUntil(() => sent().some(p => p.mark === 'client didOpen') ? true : undefined, 5000, `${label}: the client to send didOpen`);
+        const lifecycle = sent().map(p => p.mark);
+        record[`${label}:lifecycle`] = lifecycle;
+        assert.deepStrictEqual(lifecycle, ['client didClose', 'client didOpen'], `${label}: expected didClose then didOpen`);
+        const opened = publishes.findIndex((p, i) => i >= since && p.uri === uri && p.mark === 'client didOpen');
+        await waitUntil(() => publishes.slice(opened + 1).some(p => p.uri === uri && p.diagnostics) ? true : undefined,
+            SETTLE_TIMEOUT_MS, `${label}: a publish after didOpen`);
+        return reopened;
+    }
+
+    suiteSetup(async function () {
+        const ext = vscode.extensions.getExtension('ms-kusto.kusto-explorer-vscode')!;
+        const serverDir = path.join(ext.extensionPath, 'server');
+        if (!fs.existsSync(path.join(serverDir, 'Server.dll'))) {
+            this.skip();
+        }
+        const exports = (ext.isActive ? ext.exports : await ext.activate()) as {
+            server: IServer; connectionManager: ConnectionManager;
+        };
+        // A suiteSetup that times out keeps running after suiteTeardown, so stop before changing anything more.
+        const alive = () => assert.ok(!tornDown, 'suiteSetup resumed after suiteTeardown');
+        alive();
+        assert.ok('client' in exports.server, 'server/Server.dll is published but the language server did not start');
+        server = exports.server;
+        connectionManager = exports.connectionManager;
+        context = (connectionManager as unknown as { context: vscode.ExtensionContext }).context;
+
+        // The client reads its middleware on every publish and document event, so this sees each one as it happens.
+        const middleware = (server as unknown as { client: LanguageClient }).client.clientOptions.middleware!;
+        const handleDiagnostics = middleware.handleDiagnostics;
+        patch(middleware, 'handleDiagnostics', (uri, diagnostics, next) => {
+            publishes.push({ uri: uri.toString(), at: now(), diagnostics: diagnostics.map(describeDiagnostic) });
+            if (handleDiagnostics) {
+                handleDiagnostics(uri, diagnostics, next);
+            } else {
+                next(uri, diagnostics);
+            }
+        });
+        for (const name of ['didOpen', 'didClose'] as const) {
+            const prior = middleware[name];
+            patch(middleware, name, (document, next) => {
+                publishes.push({ uri: document.uri.toString(), at: now(), mark: `client ${name}` });
+                return prior ? prior(document, next) : next(document);
+            });
+        }
+
+        const globalState = context.globalState;
+        const databases = ['Samples', 'Other', 'Volatile', 'Background'];
+        const fixtureKeys = [`cluster_info: ${CLUSTER}`, ...databases.map(db => `database_info: ${CLUSTER};${db}`)];
+        const priorStore = fixtureKeys.map(key => [key, globalState.get(key)] as const);
+        const priorConnections = context.workspaceState.get(DOCUMENT_CONNECTIONS_KEY);
+        const ownUpdate = Object.getOwnPropertyDescriptor(globalState, 'update');
+        const update = globalState.update.bind(globalState);
+        (globalState as { update: typeof update }).update = (key: string, value: unknown) => {
+            if (fixtureKeys.includes(key)) {
+                storeWrites.push({ key, at: now(), isNull: value == null });
+            }
+            return update(key, storeOverride ? storeOverride(key, value) : value);
+        };
+        restore.push(async () => {
+            if (ownUpdate) {
+                Object.defineProperty(globalState, 'update', ownUpdate);
+            } else {
+                delete (globalState as { update?: unknown }).update;
+            }
+            for (const [key, value] of priorStore) {
+                await update(key, value);
+            }
+            await context.workspaceState.update(DOCUMENT_CONNECTIONS_KEY, priorConnections);
+        });
+
+        await globalState.update(fixtureKeys[0]!, {
+            databases: databases.map(name => ({ name, alternateName: '' })),
+            plugins: []
+        });
+        alive();
+        await globalState.update(`database_info: ${CLUSTER};Samples`, databaseInfo('Samples', [stormEvents]));
+        alive();
+        // Same table without State, so a switch to Other is told apart from a dropped connection (KS204).
+        await globalState.update(`database_info: ${CLUSTER};Other`,
+            databaseInfo('Other', [{ name: 'StormEvents', columns: [stormEvents.columns[1]] }]));
+        alive();
+        await globalState.update(`database_info: ${CLUSTER};Volatile`, databaseInfo('Volatile', [stormEvents]));
+        alive();
+        // Only the background refresh test reads this one, so its delayed refresh starts while that test runs.
+        await globalState.update(`database_info: ${CLUSTER};Background`, databaseInfo('Background', [stormEvents]));
+        alive();
+
+        const samples = await server.getDatabaseInfo(CLUSTER, 'Samples');
+        alive();
+        assert.strictEqual(samples?.tables?.[0]?.name, 'StormEvents', 'seeded schema was not visible to the server');
+
+        workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kusto-lang-features-'));
+        disposables.push(vscode.languages.onDidChangeDiagnostics(e => {
+            for (const uri of e.uris) {
+                events.push({ uri: uri.toString(), at: now(), diagnostics: diagnosticsOf(uri) });
+            }
+        }));
+    });
+
+    teardown(async () => {
+        await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    });
+
+    suiteTeardown(async () => {
+        tornDown = true;
+        disposables.forEach(d => d.dispose());
+        await undoAll();
+        if (workDir) {
+            fs.rmSync(workDir, { recursive: true, force: true });
+        }
+        const log = process.env.KUSTO_RUNTIME_LOG;
+        if (log) {
+            fs.writeFileSync(log, JSON.stringify({ record, events, publishes, storeWrites }, null, 2));
+        }
+    });
+
+    test('completion replaces the partial column and the editor accepts it', async function () {
+        this.timeout(60000);
+        const { editor, uri } = await openKql('complete.kql', 'StormEvents | where Sta == "TX"', 'Samples');
+        await settle('complete:unknown-column', uri, d => d.length === 1 && d[0]!.startsWith('KS142@0:20-0:23#'));
+        checkConnected('complete', uri);
+
+        const position = new vscode.Position(0, 23);
+        const list = await vscode.commands.executeCommand<vscode.CompletionList>(
+            'vscode.executeCompletionItemProvider', uri, position);
+        const state = list.items.find(i => labelOf(i) === 'State');
+        record['complete:provider'] = {
+            count: list.items.length,
+            first: list.items.slice(0, 10).map(i => ({
+                label: labelOf(i), kind: i.kind, sortText: i.sortText, range: describeRange(i.range)
+            })),
+            state: state && { kind: state.kind, sortText: state.sortText, range: describeRange(state.range) }
+        };
+        assert.ok(state, 'State is not offered');
+        // The server sends insertText without a textEdit, so VS Code derives this pair from the word at the cursor.
+        assert.deepStrictEqual(describeRange(state.range), { inserting: '0:20-0:23', replacing: '0:20-0:23' });
+
+        // Accepts through the suggest widget, so the editor picks the item and applies it, not the test.
+        editor.selection = new vscode.Selection(position, position);
+        await vscode.commands.executeCommand('editor.action.triggerSuggest');
+        await sleep(1500);
+        await vscode.commands.executeCommand('acceptSelectedSuggestion');
+        const text = await waitUntil(
+            () => editor.document.getText() !== 'StormEvents | where Sta == "TX"' ? editor.document.getText() : undefined,
+            5000, 'the accepted completion');
+        await sleep(500);
+        record['complete:accepted'] = {
+            text: editor.document.getText(),
+            caret: `${editor.selection.active.line}:${editor.selection.active.character}`
+        };
+        assert.strictEqual(text, 'StormEvents | where State == "TX"');
+        assert.strictEqual(editor.document.getText(), 'StormEvents | where State == "TX"');
+        assert.strictEqual(editor.selection.active.character, 25);
+
+        await settle('complete:cleared', uri, d => d.length === 0);
+    });
+
+    test('misspelled column is reported and clears once corrected', async function () {
+        this.timeout(60000);
+        const { editor, uri } = await openKql('misspelled.kql', 'StormEvents | where Stete == "TX"', 'Samples');
+        await settle('misspelled:error', uri, isStete);
+        checkConnected('misspelled', uri);
+
+        await editor.edit(b => b.replace(new vscode.Range(0, 20, 0, 25), 'State'));
+        await settle('misspelled:cleared', uri, d => d.length === 0);
+    });
+
+    test('diagnostics survive closing and reopening the document', async function () {
+        this.timeout(60000);
+        const { doc, uri } = await openKql('reopen.kql', 'StormEvents | where Stete == "TX"', 'Samples');
+        await settle('reopen:before', uri, isStete);
+        checkConnected('reopen', uri);
+
+        const since = publishes.length;
+        await reopen('reopen', doc);
+        await settle('reopen:after', uri, isStete);
+        checkConnected('reopen:after', uri, since);
+    });
+
+    test('switching the document database updates and then restores diagnostics', async function () {
+        this.timeout(60000);
+        const { uri } = await openKql('switch.kql', 'StormEvents | where State == "TX"', 'Samples');
+        await settle('switch:samples', uri, d => d.length === 0);
+        checkConnected('switch', uri);
+
+        await connect(uri, 'Other');
+        await settle('switch:other', uri, unknownColumn('State'));
+
+        await connect(uri, 'Samples');
+        await settle('switch:back', uri, d => d.length === 0);
+    });
+
+    test('a schema refresh that drops a column reports it', async function () {
+        this.timeout(60000);
+        const { uri } = await openKql('refresh.kql', 'StormEvents | where State == "TX"', 'Volatile');
+        await settle('refresh:before', uri, d => d.length === 0);
+        checkConnected('refresh', uri);
+
+        // Refresh clears the stored schema and reloads it; serve the changed schema on that reload.
+        const key = `database_info: ${CLUSTER};Volatile`;
+        const changed = databaseInfo('Volatile', [{ name: 'StormEvents', columns: [stormEvents.columns[1]] }]);
+        storeOverride = (k, value) => k === key && value == null ? changed : value;
+        try {
+            await server.refreshSchema(CLUSTER, 'Volatile');
+            await settle('refresh:after', uri, unknownColumn('State'));
+        } finally {
+            storeOverride = undefined;
+        }
+    });
+
+    test('the delayed background schema refresh leaves diagnostics unchanged', async function () {
+        this.timeout(90000);
+        // The first read from the store schedules the refresh 30 s later. Read Background here rather
+        // than through the document: the document path passes its per-document request token to the
+        // delayed refresh, and a later request for the same document cancels it, so it does not always run.
+        const firstRead = now();
+        assert.strictEqual((await server.getDatabaseInfo(CLUSTER, 'Background'))?.tables?.[0]?.name, 'StormEvents');
+        const { uri } = await openKql('background.kql', 'StormEvents | where Stete == "TX"', 'Background');
+        await settle('background:before', uri, isStete);
+        checkConnected('background', uri);
+
+        // The refresh starts by clearing the stored copy. Nothing before this test reads Background,
+        // so the clear is this refresh.
+        const key = `database_info: ${CLUSTER};Background`;
+        const cleared = await waitUntil(() => storeWrites.find(w => w.key === key && w.isNull && w.at >= firstRead),
+            45000, 'the background refresh to clear the stored schema');
+        record['background:cleared'] = { firstRead, at: cleared.at };
+        await settle('background:after', uri, isStete);
+        record['background:persisted'] = context.globalState.get(key) ?? null;
+    });
+});

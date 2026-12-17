@@ -1,0 +1,2 @@
+{"range":{"start":{"line":1,"character":8},"end":{"line":1,"character":13}},"severity":1,"code":"KS142","message":"The name 'Bogus' does not refer to any known column, table, variable or function."}
+{"range":{"start":{"line":4,"character":10},"end":{"line":4,"character":12}},"severity":1,"code":"KS142","message":"The name 'zz' does not refer to any known column, table, variable or function."}

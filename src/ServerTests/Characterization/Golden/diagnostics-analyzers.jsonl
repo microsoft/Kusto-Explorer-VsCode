@@ -1,0 +1,1 @@
+{"range":{"start":{"line":0,"character":26},"end":{"line":0,"character":34}},"severity":4,"code":"KS500","message":"Avoid using the 'contains' operator as it has a high compute price.\r\nUse the 'has' operator in cases when full term match is desired (see: https://aka.ms/kusto.stringterms)."}
