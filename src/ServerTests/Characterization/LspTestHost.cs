@@ -122,9 +122,12 @@ internal sealed class LspTestHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// Waits until diagnostics for <paramref name="uri"/> have been published and then stayed quiet for a
-    /// short while, and returns the last publish. Publishing is debounced and asynchronous, so a single
-    /// edit can produce more than one publish.
+    /// Waits until at least <paramref name="minimumCount"/> diagnostics publishes for <paramref name="uri"/>
+    /// have arrived and none has followed for 400 ms, and returns the last one. A single edit can publish
+    /// more than once. Publishes carry no document version, and a superseded run that is already past its
+    /// last cancellation check can still publish later, so the result is the latest publish seen, not
+    /// proof that it describes the newest text. Callers that need that compare its content with what only
+    /// the newest text produces.
     /// </summary>
     public async Task<JToken> WaitForDiagnosticsAsync(string uri, int minimumCount = 1)
     {
