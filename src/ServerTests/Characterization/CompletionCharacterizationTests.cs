@@ -139,7 +139,7 @@ public sealed class CompletionCharacterizationTests
             Position = new LSP.Position(0, 20),
         };
 
-        var cancelled = await host.Server.OnTextDocumentCompletionAsync(@params, new CancellationToken(true));
+        var cancelled = await host.WithinTimeout(host.Server.OnTextDocumentCompletionAsync(@params, new CancellationToken(true)), "the cancelled completion");
         Assert.IsTrue(cancelled?.Value is LSP.CompletionItem[] { Length: 0 }, $"expected an empty array, got {cancelled?.Value ?? "null"}");
 
         var next = await host.CompleteAsync(Uri, 0, 20);
