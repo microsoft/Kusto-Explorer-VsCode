@@ -69,6 +69,39 @@ function liveConnectionsOf(manager: ConnectionManager): Map<string, unknown> {
     return (manager as unknown as { documentConnections: Map<string, unknown> }).documentConnections;
 }
 
+type ConnectionSnapshot = {
+    /** A connection the suite adds before any test, for a document it never opens. */
+    seeded: string;
+    /** The manager's live entries in order, including the seeded one. */
+    live: [string, unknown][];
+    /** The stored list; undefined when the key was absent. */
+    stored: unknown;
+};
+
+/** A JSON copy, so later changes to the objects it came from do not change it. */
+function snapshot<T>(value: T): T {
+    return value === undefined ? value : JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** Runs every step even when an earlier one throws, then throws what failed. */
+async function runAll(what: string, steps: (() => unknown)[]): Promise<void> {
+    const errors: unknown[] = [];
+    for (const step of steps) {
+        try {
+            await step();
+        } catch (error) {
+            errors.push(error);
+        }
+    }
+    if (errors.length === 1) {
+        throw errors[0];
+    }
+    if (errors.length > 1) {
+        const details = errors.map(e => e instanceof Error ? e.stack ?? e.message : String(e));
+        throw new Error(`${what}: ${errors.length} steps failed:\n${details.join('\n')}`);
+    }
+}
+
 function labelOf(item: vscode.CompletionItem): string {
     return typeof item.label === 'string' ? item.label : item.label.label;
 }
@@ -93,6 +126,16 @@ type Publish = {
 
 const SENDING = 'connection sending: ';
 
+/**
+ * What settle accepts: the latest diagnostics published for the document after publishes[anchor]
+ * satisfy the predicate, and so do the ones the editor shows. Returns the editor's, or undefined.
+ */
+function acceptedDiagnostics(list: readonly Publish[], uri: string, anchor: number, visible: string[],
+    expected: (d: string[]) => boolean): string[] | undefined {
+    const latest = list.slice(anchor + 1).filter(p => p.uri === uri && p.diagnostics).pop();
+    return latest && expected(latest.diagnostics!) && expected(visible) ? visible : undefined;
+}
+
 /** The only diagnostic is KS142 for the column name at 0:20. */
 const unknownColumn = (name: string) => (d: string[]) =>
     d.length === 1 && d[0]!.startsWith(`KS142@0:20-0:${20 + name.length}#0 The name '${name}' `);
@@ -103,6 +146,8 @@ suite('Language Features (real server) Integration Tests', () => {
     let connectionManager: ConnectionManager;
     let context: vscode.ExtensionContext;
     let workDir: string;
+    let connections: ConnectionSnapshot | undefined;
+    let checkStoreRestored: (() => void) | undefined;
     let tornDown = false;
     const record: Record<string, unknown> = {};
     const events: { uri: string; at: number; diagnostics: string[] }[] = [];
@@ -123,9 +168,7 @@ suite('Language Features (real server) Integration Tests', () => {
     }
 
     async function undoAll() {
-        for (const undo of restore.splice(0).reverse()) {
-            await undo();
-        }
+        await runAll('restoring after the suite', restore.splice(0).reverse());
     }
 
     /** Replaces a client middleware member until the suite ends. */
@@ -143,10 +186,10 @@ suite('Language Features (real server) Integration Tests', () => {
     }
 
     /**
-     * Waits for the diagnostics to satisfy the predicate, then checks nothing later changes them.
-     * Only a result published after the test last sent the document's connection, and after the
-     * publishes index `since` when given, counts, so an empty editor before the first publish, or a
-     * result from before a reopen, is not taken for the new one.
+     * Waits until the latest diagnostics published for the document, and those the editor shows, both
+     * satisfy the predicate, then checks nothing later changes them. Only publishes after the test last
+     * sent the document's connection, and after the publishes index `since` when given, count, so an
+     * empty editor before the first publish, or a result from before a reopen, is not taken for the new one.
      */
     async function settle(label: string, uri: vscode.Uri, expected: (d: string[]) => boolean, since = -1): Promise<string[]> {
         const before = eventsFor(uri).length;
@@ -154,13 +197,7 @@ suite('Language Features (real server) Integration Tests', () => {
         const sending = publishes.map(p => p.uri === target && !!p.mark?.startsWith(SENDING)).lastIndexOf(true);
         const anchor = Math.max(sending, since);
         const settled = await waitUntil(
-            () => {
-                if (!publishes.slice(anchor + 1).some(p => p.uri === target && p.diagnostics)) {
-                    return undefined;
-                }
-                const d = diagnosticsOf(uri);
-                return expected(d) ? d : undefined;
-            },
+            () => acceptedDiagnostics(publishes, target, anchor, diagnosticsOf(uri), expected),
             SETTLE_TIMEOUT_MS,
             () => `${label} (last: ${JSON.stringify(diagnosticsOf(uri))})`);
         const settledAt = eventsFor(uri).length;
@@ -198,22 +235,32 @@ suite('Language Features (real server) Integration Tests', () => {
     }
 
     /**
-     * Saves through the manager, as its next connection change would, and checks only the connections
-     * from before the suite are written; then puts the stored list back, absent if it was absent.
+     * Compares the manager's live connections and the stored list with copies taken before the tests,
+     * then saves through the manager, as its next connection change would, and checks it writes the
+     * live connections from before the tests. Finally drops the seeded connection and puts the stored
+     * list back, absent if it was absent.
      */
-    async function checkConnectionsRestored() {
+    async function checkConnectionsRestored(expected: ConnectionSnapshot) {
         const state = context.workspaceState;
-        const stored = state.get(DOCUMENT_CONNECTIONS_KEY);
-        const expected = [...liveConnectionsOf(connectionManager).keys()];
+        const live = liveConnectionsOf(connectionManager);
         try {
+            const restored = {
+                live: snapshot([...live]),
+                stored: snapshot(state.get(DOCUMENT_CONNECTIONS_KEY)),
+                hasKey: state.keys().includes(DOCUMENT_CONNECTIONS_KEY)
+            };
             await (connectionManager as unknown as { saveDocumentConnections(): Promise<void> }).saveDocumentConnections();
-            const saved = (state.get<{ uri: string }[]>(DOCUMENT_CONNECTIONS_KEY) ?? []).map(c => c.uri);
-            record['connections:restored'] = { expected, saved };
-            assert.ok(!saved.some(uri => uri.includes(path.basename(workDir))),
-                `a test document's connection survived the suite: ${JSON.stringify(saved)}`);
-            assert.deepStrictEqual(saved, expected);
+            const saved = snapshot(state.get(DOCUMENT_CONNECTIONS_KEY));
+            record['connections:restored'] = { expected, restored, saved };
+            assert.deepStrictEqual(restored.live, expected.live, 'the live connections differ from before the tests');
+            assert.deepStrictEqual(restored.stored, expected.stored, 'the stored connections differ from before the tests');
+            assert.strictEqual(restored.hasKey, expected.stored !== undefined,
+                'the stored connections key is present or absent unlike before the tests');
+            assert.deepStrictEqual(saved, expected.live.map(([, connection]) => connection),
+                'the next save wrote other connections than the live ones from before the tests');
         } finally {
-            await state.update(DOCUMENT_CONNECTIONS_KEY, stored);
+            live.delete(expected.seeded);
+            await state.update(DOCUMENT_CONNECTIONS_KEY, expected.stored);
         }
     }
 
@@ -291,10 +338,22 @@ suite('Language Features (real server) Integration Tests', () => {
         const databases = ['Samples', 'Other', 'Volatile', 'Background'];
         const fixtureKeys = [`cluster_info: ${CLUSTER}`, ...databases.map(db => `database_info: ${CLUSTER};${db}`)];
         const priorStore = fixtureKeys.map(key => [key, globalState.get(key)] as const);
+        // [key, present, value] for each seeded schema key, copied before the suite changes them.
+        const storeEntries = () => snapshot(fixtureKeys.map(key => [key, globalState.keys().includes(key), globalState.get(key)]));
+        const storeBefore = storeEntries();
+        checkStoreRestored = () => assert.deepStrictEqual(storeEntries(), storeBefore,
+            'the seeded schema keys differ from before the suite');
         // The tests connect their own documents. Put back both the stored list and the manager's live
-        // map, which the manager writes over the stored list on its next save.
+        // map, which the manager writes over the stored list on its next save. The seeded connection,
+        // for a document the suite never opens, stands for one the user had, so the check after the
+        // tests fails if the live connections are not put back.
         const priorConnections = context.workspaceState.get(DOCUMENT_CONNECTIONS_KEY);
         const liveConnections = liveConnectionsOf(connectionManager);
+        const seeded = vscode.Uri.file(path.join(os.tmpdir(), `kusto-lang-features-seed-${process.pid}.kql`)).toString();
+        assert.ok(!liveConnections.has(seeded), `${seeded} already has a connection`);
+        const storedBefore = snapshot(priorConnections);
+        liveConnections.set(seeded, { uri: seeded, cluster: CLUSTER, database: 'Seeded' });
+        connections = { seeded, live: snapshot([...liveConnections]), stored: storedBefore };
         const priorLive = new Map(liveConnections);
         const ownUpdate = Object.getOwnPropertyDescriptor(globalState, 'update');
         const update = globalState.update.bind(globalState);
@@ -304,20 +363,23 @@ suite('Language Features (real server) Integration Tests', () => {
             }
             return update(key, storeOverride ? storeOverride(key, value) : value);
         };
-        restore.push(async () => {
+        // undoAll runs these last first, and runs each one even if another fails.
+        restore.push(() => context.workspaceState.update(DOCUMENT_CONNECTIONS_KEY, priorConnections));
+        restore.push(() => {
+            liveConnections.clear();
+            for (const [uri, connection] of priorLive) {
+                liveConnections.set(uri, connection);
+            }
+        });
+        for (const [key, value] of priorStore) {
+            restore.push(() => update(key, value));
+        }
+        restore.push(() => {
             if (ownUpdate) {
                 Object.defineProperty(globalState, 'update', ownUpdate);
             } else {
                 delete (globalState as { update?: unknown }).update;
             }
-            for (const [key, value] of priorStore) {
-                await update(key, value);
-            }
-            liveConnections.clear();
-            for (const [uri, connection] of priorLive) {
-                liveConnections.set(uri, connection);
-            }
-            await context.workspaceState.update(DOCUMENT_CONNECTIONS_KEY, priorConnections);
         });
 
         await globalState.update(fixtureKeys[0]!, {
@@ -364,21 +426,19 @@ suite('Language Features (real server) Integration Tests', () => {
 
     suiteTeardown(async () => {
         tornDown = true;
-        disposables.forEach(d => d.dispose());
-        await undoAll();
-        try {
-            if (workDir) {
-                await checkConnectionsRestored();
+        await runAll('cleaning up after the suite', [
+            () => disposables.forEach(d => d.dispose()),
+            undoAll,
+            () => checkStoreRestored?.(),
+            () => connections && checkConnectionsRestored(connections),
+            () => workDir && fs.rmSync(workDir, { recursive: true, force: true }),
+            () => {
+                const log = process.env.KUSTO_RUNTIME_LOG;
+                if (log) {
+                    fs.writeFileSync(log, JSON.stringify({ record, events, publishes, changes, storeWrites }, null, 2));
+                }
             }
-        } finally {
-            if (workDir) {
-                fs.rmSync(workDir, { recursive: true, force: true });
-            }
-            const log = process.env.KUSTO_RUNTIME_LOG;
-            if (log) {
-                fs.writeFileSync(log, JSON.stringify({ record, events, publishes, changes, storeWrites }, null, 2));
-            }
-        }
+        ]);
     });
 
     test('completion replaces the partial column and the editor accepts it', async function () {
@@ -512,5 +572,30 @@ suite('Language Features (real server) Integration Tests', () => {
             `a publish after the background refresh changed the diagnostics: ${JSON.stringify(republished.map(p => p.diagnostics))}`);
         assert.ok(isStete(diagnosticsOf(uri)), `diagnostics after the background refresh: ${JSON.stringify(diagnosticsOf(uri))}`);
         record['background:persisted'] = context.globalState.get(key) ?? null;
+    });
+});
+
+suite('Language Features settle acceptance', () => {
+    const uri = 'file:///a.kql';
+    const stete = ['KS142@0:20-0:25#0 The name \'Stete\' does not refer to any known column, table, variable or function.'];
+    const opened: Publish = { uri, at: 0, mark: 'client didOpen' };
+    const published = (diagnostics: string[], forUri = uri): Publish => ({ uri: forUri, at: 0, diagnostics });
+
+    test('the expected result published after the anchor and shown is accepted', () => {
+        assert.deepStrictEqual(acceptedDiagnostics([opened, published(stete)], uri, 0, stete, isStete), stete);
+    });
+
+    test('another result published after the anchor is not, though the editor shows the expected one', () => {
+        assert.strictEqual(acceptedDiagnostics([opened, published([])], uri, 0, stete, isStete), undefined);
+        assert.strictEqual(acceptedDiagnostics([opened, published(stete), published([])], uri, 0, stete, isStete), undefined);
+    });
+
+    test('the expected result published before the anchor or for another document is not', () => {
+        assert.strictEqual(acceptedDiagnostics([published(stete), opened], uri, 1, stete, isStete), undefined);
+        assert.strictEqual(acceptedDiagnostics([opened, published(stete, 'file:///b.kql')], uri, 0, stete, isStete), undefined);
+    });
+
+    test('the expected result published is not accepted while the editor shows another', () => {
+        assert.strictEqual(acceptedDiagnostics([opened, published(stete)], uri, 0, [], isStete), undefined);
     });
 });
