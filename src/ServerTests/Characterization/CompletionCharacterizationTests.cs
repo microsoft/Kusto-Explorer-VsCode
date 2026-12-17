@@ -64,6 +64,10 @@ public sealed class CompletionCharacterizationTests
         Golden.Verify("completion-space-after-comma-close", await CompleteAtMarkerAsync("StormEvents | summarize count() by bin(StartTime, §)\n| take 1", " "));
 
     [TestMethod]
+    public async Task SpaceTrigger_AfterCommaBeforeText_Rejected() =>
+        Assert.AreEqual("[]", (await CompleteAtMarkerAsync("StormEvents | summarize count() by bin(StartTime, §StartTime)\n| take 1", " "))?.ToString(Formatting.None));
+
+    [TestMethod]
     public async Task EqualsTrigger() =>
         Golden.Verify("completion-equals-trigger", await CompleteAtMarkerAsync("StormEvents | extend x =§", "="));
 
