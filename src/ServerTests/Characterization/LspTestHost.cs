@@ -158,7 +158,7 @@ internal sealed class LspTestHost : IAsyncDisposable
     {
         _client.Dispose();
         _server.Stop();
-        try { await _serverRun.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        await _serverRun.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private sealed class ClientTarget
