@@ -4,7 +4,8 @@
 /*
  * End-to-end diagnostics and completion through the real language server, as the editor
  * receives them. Runs only when a server is published into ./server (npm run build-debug-server);
- * otherwise the suite is skipped. If a server is published but does not start, the suite fails.
+ * otherwise the suite is skipped, unless KUSTO_REQUIRE_SERVER=1 (as in CI), which makes a missing
+ * server a failure. If a server is published but does not start, the suite fails.
  *
  * Schema comes from seeded globalState for a cluster that has no registered connection, so the
  * server never contacts a cluster. Set KUSTO_RUNTIME_LOG to a file path to record what the editor
@@ -64,6 +65,10 @@ function diagnosticsOf(uri: vscode.Uri): string[] {
     return vscode.languages.getDiagnostics(uri).map(describeDiagnostic);
 }
 
+function liveConnectionsOf(manager: ConnectionManager): Map<string, unknown> {
+    return (manager as unknown as { documentConnections: Map<string, unknown> }).documentConnections;
+}
+
 function labelOf(item: vscode.CompletionItem): string {
     return typeof item.label === 'string' ? item.label : item.label.label;
 }
@@ -105,7 +110,8 @@ suite('Language Features (real server) Integration Tests', () => {
     const publishes: Publish[] = [];
     // Every text change to any open document, as "range text" pairs.
     const changes: { uri: string; at: number; edits: string[] }[] = [];
-    const storeWrites: { key: string; at: number; isNull: boolean }[] = [];
+    // publishIndex is publishes.length at the write, so publishes.slice(publishIndex) came after it.
+    const storeWrites: { key: string; at: number; isNull: boolean; publishIndex: number }[] = [];
     let storeOverride: ((key: string, value: unknown) => unknown) | undefined;
     const restore: (() => Thenable<void> | void)[] = [];
     const disposables: vscode.Disposable[] = [];
@@ -138,16 +144,18 @@ suite('Language Features (real server) Integration Tests', () => {
 
     /**
      * Waits for the diagnostics to satisfy the predicate, then checks nothing later changes them.
-     * Only a result published after the test last sent the document's connection counts, so an
-     * empty editor before the first publish is not taken for a clean result.
+     * Only a result published after the test last sent the document's connection, and after the
+     * publishes index `since` when given, counts, so an empty editor before the first publish, or a
+     * result from before a reopen, is not taken for the new one.
      */
-    async function settle(label: string, uri: vscode.Uri, expected: (d: string[]) => boolean): Promise<string[]> {
+    async function settle(label: string, uri: vscode.Uri, expected: (d: string[]) => boolean, since = -1): Promise<string[]> {
         const before = eventsFor(uri).length;
         const target = uri.toString();
         const sending = publishes.map(p => p.uri === target && !!p.mark?.startsWith(SENDING)).lastIndexOf(true);
+        const anchor = Math.max(sending, since);
         const settled = await waitUntil(
             () => {
-                if (!publishes.slice(sending + 1).some(p => p.uri === target && p.diagnostics)) {
+                if (!publishes.slice(anchor + 1).some(p => p.uri === target && p.diagnostics)) {
                     return undefined;
                 }
                 const d = diagnosticsOf(uri);
@@ -189,6 +197,26 @@ suite('Language Features (real server) Integration Tests', () => {
             `${label}: a result without the connection was published after one with it`);
     }
 
+    /**
+     * Saves through the manager, as its next connection change would, and checks only the connections
+     * from before the suite are written; then puts the stored list back, absent if it was absent.
+     */
+    async function checkConnectionsRestored() {
+        const state = context.workspaceState;
+        const stored = state.get(DOCUMENT_CONNECTIONS_KEY);
+        const expected = [...liveConnectionsOf(connectionManager).keys()];
+        try {
+            await (connectionManager as unknown as { saveDocumentConnections(): Promise<void> }).saveDocumentConnections();
+            const saved = (state.get<{ uri: string }[]>(DOCUMENT_CONNECTIONS_KEY) ?? []).map(c => c.uri);
+            record['connections:restored'] = { expected, saved };
+            assert.ok(!saved.some(uri => uri.includes(path.basename(workDir))),
+                `a test document's connection survived the suite: ${JSON.stringify(saved)}`);
+            assert.deepStrictEqual(saved, expected);
+        } finally {
+            await state.update(DOCUMENT_CONNECTIONS_KEY, stored);
+        }
+    }
+
     async function openKql(name: string, text: string, database: string) {
         const file = path.join(workDir, name);
         fs.writeFileSync(file, text);
@@ -225,6 +253,8 @@ suite('Language Features (real server) Integration Tests', () => {
         const ext = vscode.extensions.getExtension('ms-kusto.kusto-explorer-vscode')!;
         const serverDir = path.join(ext.extensionPath, 'server');
         if (!fs.existsSync(path.join(serverDir, 'Server.dll'))) {
+            assert.notStrictEqual(process.env.KUSTO_REQUIRE_SERVER, '1',
+                `KUSTO_REQUIRE_SERVER=1 but no server is published at ${serverDir}; run npm run build-debug-server`);
             this.skip();
         }
         const exports = (ext.isActive ? ext.exports : await ext.activate()) as {
@@ -261,12 +291,16 @@ suite('Language Features (real server) Integration Tests', () => {
         const databases = ['Samples', 'Other', 'Volatile', 'Background'];
         const fixtureKeys = [`cluster_info: ${CLUSTER}`, ...databases.map(db => `database_info: ${CLUSTER};${db}`)];
         const priorStore = fixtureKeys.map(key => [key, globalState.get(key)] as const);
+        // The tests connect their own documents. Put back both the stored list and the manager's live
+        // map, which the manager writes over the stored list on its next save.
         const priorConnections = context.workspaceState.get(DOCUMENT_CONNECTIONS_KEY);
+        const liveConnections = liveConnectionsOf(connectionManager);
+        const priorLive = new Map(liveConnections);
         const ownUpdate = Object.getOwnPropertyDescriptor(globalState, 'update');
         const update = globalState.update.bind(globalState);
         (globalState as { update: typeof update }).update = (key: string, value: unknown) => {
             if (fixtureKeys.includes(key)) {
-                storeWrites.push({ key, at: now(), isNull: value == null });
+                storeWrites.push({ key, at: now(), isNull: value == null, publishIndex: publishes.length });
             }
             return update(key, storeOverride ? storeOverride(key, value) : value);
         };
@@ -278,6 +312,10 @@ suite('Language Features (real server) Integration Tests', () => {
             }
             for (const [key, value] of priorStore) {
                 await update(key, value);
+            }
+            liveConnections.clear();
+            for (const [uri, connection] of priorLive) {
+                liveConnections.set(uri, connection);
             }
             await context.workspaceState.update(DOCUMENT_CONNECTIONS_KEY, priorConnections);
         });
@@ -328,12 +366,18 @@ suite('Language Features (real server) Integration Tests', () => {
         tornDown = true;
         disposables.forEach(d => d.dispose());
         await undoAll();
-        if (workDir) {
-            fs.rmSync(workDir, { recursive: true, force: true });
-        }
-        const log = process.env.KUSTO_RUNTIME_LOG;
-        if (log) {
-            fs.writeFileSync(log, JSON.stringify({ record, events, publishes, changes, storeWrites }, null, 2));
+        try {
+            if (workDir) {
+                await checkConnectionsRestored();
+            }
+        } finally {
+            if (workDir) {
+                fs.rmSync(workDir, { recursive: true, force: true });
+            }
+            const log = process.env.KUSTO_RUNTIME_LOG;
+            if (log) {
+                fs.writeFileSync(log, JSON.stringify({ record, events, publishes, changes, storeWrites }, null, 2));
+            }
         }
     });
 
@@ -404,7 +448,8 @@ suite('Language Features (real server) Integration Tests', () => {
 
         const since = publishes.length;
         await reopen('reopen', doc);
-        await settle('reopen:after', uri, isStete);
+        const opened = publishes.findIndex((p, i) => i >= since && p.uri === uri.toString() && p.mark === 'client didOpen');
+        await settle('reopen:after', uri, isStete, opened);
         checkConnected('reopen:after', uri, since);
     });
 
@@ -450,13 +495,22 @@ suite('Language Features (real server) Integration Tests', () => {
         await settle('background:before', uri, isStete);
         checkConnected('background', uri);
 
-        // The refresh starts by clearing the stored copy. Nothing before this test reads Background,
-        // so the clear is this refresh.
+        // The refresh ends by storing what it loaded. The fixture cluster cannot be reached, so it stores
+        // null and the server keeps the schema it already had. Nothing before this test reads Background,
+        // so that write is this refresh.
         const key = `database_info: ${CLUSTER};Background`;
-        const cleared = await waitUntil(() => storeWrites.find(w => w.key === key && w.isNull && w.at >= firstRead),
-            45000, 'the background refresh to clear the stored schema');
-        record['background:cleared'] = { firstRead, at: cleared.at };
-        await settle('background:after', uri, isStete);
+        const refreshed = await waitUntil(() => storeWrites.find(w => w.key === key && w.isNull && w.at >= firstRead),
+            45000, 'the background refresh to store its result');
+        record['background:cleared'] = { firstRead, at: refreshed.at };
+        // The server does not republish after a background refresh, so there may be no newer result to
+        // wait for. This checks the diagnostics are unchanged once the refresh has run, not that the
+        // server re-evaluated the document; any publish after the refresh must agree.
+        await sleep(QUIET_MS);
+        const republished = publishes.slice(refreshed.publishIndex).filter(p => p.uri === uri.toString() && p.diagnostics);
+        record['background:after'] = { republished: republished.map(p => p.diagnostics), diagnostics: diagnosticsOf(uri) };
+        assert.ok(republished.every(p => isStete(p.diagnostics!)),
+            `a publish after the background refresh changed the diagnostics: ${JSON.stringify(republished.map(p => p.diagnostics))}`);
+        assert.ok(isStete(diagnosticsOf(uri)), `diagnostics after the background refresh: ${JSON.stringify(diagnosticsOf(uri))}`);
         record['background:persisted'] = context.globalState.get(key) ?? null;
     });
 });
