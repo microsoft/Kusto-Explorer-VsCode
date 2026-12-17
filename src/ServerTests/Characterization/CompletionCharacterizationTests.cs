@@ -52,6 +52,18 @@ public sealed class CompletionCharacterizationTests
         Golden.Verify("completion-space-rejected", await CompleteAtMarkerAsync("StormEvents | where State == \"x\" §", " "));
 
     [TestMethod]
+    public async Task SpaceTrigger_BeforeText_LastLine() =>
+        Golden.Verify("completion-space-before-text-last-line", await CompleteAtMarkerAsync("StormEvents | where §State == \"x\"", " "));
+
+    [TestMethod]
+    public async Task SpaceTrigger_BeforeText_Rejected() =>
+        Golden.Verify("completion-space-before-text", await CompleteAtMarkerAsync("StormEvents | where §State == \"x\"\n| take 1", " "));
+
+    [TestMethod]
+    public async Task SpaceTrigger_AfterCommaBeforeCloseParen() =>
+        Golden.Verify("completion-space-after-comma-close", await CompleteAtMarkerAsync("StormEvents | summarize count() by bin(StartTime, §)\n| take 1", " "));
+
+    [TestMethod]
     public async Task EqualsTrigger() =>
         Golden.Verify("completion-equals-trigger", await CompleteAtMarkerAsync("StormEvents | extend x =§", "="));
 
