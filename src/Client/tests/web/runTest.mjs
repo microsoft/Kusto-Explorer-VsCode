@@ -19,7 +19,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const extensionDevelopmentPath = fileURLToPath(new URL('../..', import.meta.url));
-const extensionTestsPath = fileURLToPath(new URL('./suite.js', import.meta.url));
+const language = process.argv.includes('--wasm');
+const extensionTestsPath = fileURLToPath(new URL(language ? './language.js' : './suite.js', import.meta.url));
 
 function getToken() {
     try {
@@ -32,10 +33,10 @@ function getToken() {
 
 const folderPath = mkdtempSync(join(tmpdir(), 'kusto-web-test-'));
 try {
-    const token = getToken();
+    const token = language ? '' : getToken();
     if (token) {
         writeFileSync(join(folderPath, 'token.txt'), token);
-    } else {
+    } else if (!language) {
         console.log('No Azure CLI token (run `az login`); checking activation only.');
     }
     await runTests({

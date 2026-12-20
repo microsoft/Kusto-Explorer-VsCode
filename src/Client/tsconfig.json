@@ -28,5 +28,5 @@
     "moduleResolution": "bundler"
   },
   "include": [ "**/*.ts", "**/*.mts" ],
-  "exclude": [ "node_modules", "out", "tests", ".vscode-test-web" ]
+  "exclude": [ "node_modules", "out", "tests", ".vscode-test-web", "web/language" ]
 }

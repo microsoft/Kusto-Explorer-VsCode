@@ -116,8 +116,27 @@ The one exception is **VS Code for the Web** (vscode.dev, github.dev, Codespaces
 where the .NET server cannot run. There, `WebServer`
 ([src/Client/features/webServer.ts](src/Client/features/webServer.ts)) extends `NullServer`: it runs
 queries, decodes connections, loads schema and splits query ranges by calling the Kusto REST API
-directly, and every Kusto.Language-dependent feature (completion, diagnostics, formatting, semantic
-tokens, entity definitions) keeps the `NullServer` defaults. See §3.1.
+directly. The default web build has no language engine. The opt-in WebAssembly build below adds
+completion and diagnostics; formatting, semantic tokens and entity definitions still need desktop.
+
+### WebAssembly language build
+
+From `src/Client`, install a compatible `@kusto/language-service-wasm` producer artifact with
+`npm install --no-save <path-to-tarball>` after `npm ci`. Run `npm run test:web:wasm` to type-check
+and bundle the web entry, exercise the worker lifecycle and run the offline language suite in
+Chromium. `npm run compile-web:wasm` builds just the extension and worker. The ordinary web build
+removes the opt-in runtime assets. Do not ship a local prototype or pin a private tarball.
+
+`web/language/extension.ts` registers VS Code providers after shared web activation. The extension
+host starts the package's typed service and owns a disposable child worker. Its classic bootstrap
+imports the public worker module at an absolute URL; the engine never runs on the shared extension
+host. Serve the module and its sibling runtime assets together, with WebAssembly MIME support.
+
+Protocol 1.0 binds one database's tables and columns at a time. `WebLanguageManager` serializes
+schema binding, document synchronization and each read, reusing the connection cache and acknowledged
+document versions. A stale or cancelled request cannot publish. A worker failure permits one bounded
+replacement; after failed recovery, reselect a connection to retry.
+Query execution stays on the existing REST path.
 
 ### A note on history: from "an LSP server" to "a VS Code extension"
 
