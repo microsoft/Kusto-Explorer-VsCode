@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { csvFileNameForTable, escapeCsvField, formatCsvValue, resultTableToCsv } from '../../features/csv';
-import { parseJsonPreservingBigInts, toResultTable } from '../../features/kustoResponse';
+import { toResultTable } from '../../features/kustoResponse';
 import type { ResultTable } from '../../features/server';
 
 function table(columns: [string, string][], rows: unknown[][], name = 'PrimaryResult'): ResultTable {
@@ -104,9 +104,10 @@ describe('resultTableToCsv', () => {
     });
 
     it('keeps long values beyond 2^53 exact when the transport preserved them (web host)', () => {
+        // The web client sets the SDK's largeIntegersAsStrings, which delivers these longs as exact decimal strings.
         const body = '{"TableName":"T","Columns":[{"ColumnName":"v","ColumnType":"long"},{"ColumnName":"d","ColumnType":"dynamic"},{"ColumnName":"t","ColumnType":"datetime"}],'
-            + '"Rows":[[9223372036854775807,{"k":"v, \\"q\\""},"2024-01-02T03:04:05Z"],[-9007199254740993,null,null]]}';
-        const parsed = parseJsonPreservingBigInts(body) as Parameters<typeof toResultTable>[0];
+            + '"Rows":[["9223372036854775807",{"k":"v, \\"q\\""},"2024-01-02T03:04:05Z"],["-9007199254740993",null,null]]}';
+        const parsed = JSON.parse(body) as Parameters<typeof toResultTable>[0];
         const csv = resultTableToCsv(toResultTable(parsed));
         expect(csv).toBe(
             'v,d,t\r\n'
