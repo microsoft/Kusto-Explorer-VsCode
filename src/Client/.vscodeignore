@@ -3,6 +3,7 @@ features/**/*.ts
 web/**
 *.ts
 scripts/**
+*.mts
 tsconfig.json
 
 # Build artifacts not needed in package
