@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using Kusto.Language;
+using Kusto.Language.Symbols;
 using Kusto.Vscode;
 
 namespace Tests.Utilities;
@@ -115,6 +116,24 @@ public class SignatureHelpFeaturesTests
     }
 
     [TestMethod]
+    public void QualifiedInvokedFunction_ParametersAreOffsetByTheImplicitTabularArgument()
+    {
+        var function = new FunctionSymbol("f", "(T: (a: long), x: long, y: long)", "{ T }");
+        var database = new DatabaseSymbol("x", function);
+        var globals = GlobalState.Default
+            .WithCluster(new ClusterSymbol("help.kusto.windows.net", database))
+            .WithDatabase(database);
+
+        foreach (var qualifier in new[] { "database('x').", "cluster('help.kusto.windows.net').database('x')." })
+        {
+            var info = GetHelp($"print a = 1 | invoke {qualifier}f(1, $2)", globals);
+
+            Assert.AreEqual(1, info.Signatures.Count, qualifier);
+            Assert.AreEqual(2, info.ActiveParameter, qualifier);
+        }
+    }
+
+    [TestMethod]
     public void FunctionCalledDirectly_ParametersAreNotOffset()
     {
         const string call = TabularFirstFunction + "print f(datatable(a: long)[], ";
@@ -154,14 +173,11 @@ public class SignatureHelpFeaturesTests
     [TestMethod]
     public void DatabaseFunction_DocumentationFromDocString()
     {
-        var function = new Kusto.Language.Symbols.FunctionSymbol("MyFunc", "(x: long)", "{ print x }", "Adds things.");
-        var globals = GlobalState.Default.WithDatabase(new Kusto.Language.Symbols.DatabaseSymbol("db", function));
-        var (query, position) = ExtractPosition("MyFunc($");
-        var code = KustoCode.ParseAndAnalyze(query, globals);
+        var function = new FunctionSymbol("MyFunc", "(x: long)", "{ print x }", "Adds things.");
+        var globals = GlobalState.Default.WithDatabase(new DatabaseSymbol("db", function));
 
-        var info = SignatureHelpFeatures.GetSignatureHelp(code, position, CancellationToken.None).Value;
+        var info = GetHelp("MyFunc($", globals);
 
-        Assert.IsNotNull(info);
         Assert.AreEqual("MyFunc(x: long)", info.Signatures[0].Label);
         Assert.AreEqual("Adds things.", info.Signatures[0].Documentation);
     }
@@ -231,9 +247,9 @@ public class SignatureHelpFeaturesTests
         Assert.ThrowsExactly<OperationCanceledException>(() => SignatureHelpFeatures.GetSignatureHelp(code, position, cts.Token));
     }
 
-    private static SignatureHelpInfo GetHelp(string queryWithCursor)
+    private static SignatureHelpInfo GetHelp(string queryWithCursor, GlobalState? globals = null)
     {
-        var result = Run(queryWithCursor);
+        var result = Run(queryWithCursor, globals);
         Assert.IsNull(result.Error, result.Error);
         Assert.IsNotNull(result.Value, "expected signature help");
         return result.Value;
@@ -249,10 +265,10 @@ public class SignatureHelpFeaturesTests
         Assert.AreEqual(-1, result.Value.ActiveParameter);
     }
 
-    private static FeatureResult<SignatureHelpInfo> Run(string queryWithCursor)
+    private static FeatureResult<SignatureHelpInfo> Run(string queryWithCursor, GlobalState? globals = null)
     {
         var (query, position) = ExtractPosition(queryWithCursor);
-        var code = KustoCode.ParseAndAnalyze(query, GlobalState.Default);
+        var code = KustoCode.ParseAndAnalyze(query, globals ?? GlobalState.Default);
         return SignatureHelpFeatures.GetSignatureHelp(code, position, CancellationToken.None);
     }
 
