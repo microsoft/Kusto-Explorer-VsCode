@@ -60,6 +60,20 @@ public class ConnectionManagerTests
     }
 
     [TestMethod]
+    public void GetOrAddConnection_HostWithoutShortName_ReturnsConnection()
+    {
+        // KustoFacts.GetShortHostName returns null for a single-label host such as
+        // "localhost", so there is no short-name alias to register.
+        var manager = new ConnectionManager();
+
+        var connection = manager.GetOrAddConnection("Data Source=http://localhost:11011;Initial Catalog=MyDatabase");
+
+        Assert.IsNotNull(connection);
+        Assert.AreEqual("localhost", connection.Cluster);
+        Assert.IsTrue(manager.TryGetConnection("localhost", out _));
+    }
+
+    [TestMethod]
     [DataRow("https://mycluster.kusto.windows.net", "mycluster.kusto.windows.net", "mycluster")]
     [DataRow(WorkspaceUri, WorkspaceUri, "ade.loganalytics.io")]
     [DataRow(ComponentUri, ComponentUri, "ade.applicationinsights.io")]

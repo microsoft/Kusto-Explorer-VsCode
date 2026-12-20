@@ -2,7 +2,7 @@
   "name": "kusto-explorer-vscode",
   "displayName": "Microsoft Kusto Explorer",
   "description": "Edit, run and chart Kusto queries (KQL).",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "publisher": "ms-kusto",
   "author": "Microsoft",
   "license": "MIT",
@@ -1086,6 +1086,11 @@
             "type": "boolean",
             "default": true,
             "description": "Show query separator lines (---) in the editor."
+          },
+          "msKustoExplorer.editor.showCodeLensForActiveQueryOnly": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the query action CodeLens (Select, Run, Copy, Format, Results) only above the query block containing the cursor or selection, instead of above every query block. A query that is still running keeps its running indicator even when the cursor moves elsewhere."
           }
         }
       },
@@ -2338,7 +2343,7 @@
     ]
   },
   "dependencies": {
-    "fast-xml-parser": "^5.10.1",
+    "fast-xml-parser": "^5.12.1",
     "vscode-languageclient": "^9.0.0"
   },
   "devDependencies": {
@@ -2350,15 +2355,18 @@
     "esbuild": "^0.28.1",
     "eslint": "^9.0.0",
     "typescript": "^5.0.0",
-    "typescript-eslint": "^8.62.0",
-    "vitest": "^4.1.9"
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^4.1.12"
   },
   "overrides": {
+    "@vscode/test-cli": {
+      "minimatch": "^11.0.1"
+    },
     "diff": "^8.0.3",
-    "glob": "^13.0.6",
-    "js-yaml": "^4.3.1",
-    "serialize-javascript": "^7.0.5",
-    "vite": "8.0.16"
+    "glob": "^14.0.6",
+    "js-yaml": "^4.3.2",
+    "serialize-javascript": "^7.1.3",
+    "vite": "^8.3.8"
   },
   "allowScripts": {
     "esbuild@0.28.1": true
