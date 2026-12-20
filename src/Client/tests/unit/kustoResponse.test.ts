@@ -3,7 +3,6 @@
 
 import { describe, it, expect } from 'vitest';
 import {
-    parseJsonPreservingBigInts,
     stripLeadingTrivia,
     isCommand,
     isClientDirective,
@@ -56,24 +55,6 @@ function v2Response(primary: { id: number; columns: [string, string][]; rows: un
     return frames;
 }
 
-describe('parseJsonPreservingBigInts', () => {
-    it('keeps unsafe integers as exact strings when the runtime exposes the source', () => {
-        const parsed = parseJsonPreservingBigInts('{"big":9007199254740993,"small":42,"neg":-9223372036854775808,"real":1.5e300}') as Record<string, unknown>;
-        // Node 22+ / Chromium expose context.source; older runtimes degrade to plain numbers.
-        const supportsSource = parsed['big'] !== 9007199254740992;
-        if (supportsSource) {
-            expect(parsed['big']).toBe('9007199254740993');
-            expect(parsed['neg']).toBe('-9223372036854775808');
-        }
-        expect(parsed['small']).toBe(42);
-        expect(parsed['real']).toBe(1.5e300);
-    });
-
-    it('throws on invalid JSON', () => {
-        expect(() => parseJsonPreservingBigInts('{')).toThrow();
-    });
-});
-
 describe('query text helpers', () => {
     it('strips leading whitespace and comment lines', () => {
         expect(stripLeadingTrivia('  // c1\n\t// c2\r\n  .show tables')).toBe('.show tables');
@@ -101,6 +82,35 @@ describe('query ranges', () => {
             { start: { line: 0, character: 0 }, end: { line: 1, character: 8 } },
             { start: { line: 4, character: 0 }, end: { line: 4, character: 7 } },
             { start: { line: 6, character: 0 }, end: { line: 6, character: 7 } },
+        ]);
+    });
+
+    it.each(['```', '~~~'])('keeps blank lines within %s strings, but not after closing', fence => {
+        const query = `print x=${fence}first\n\nlast${fence}\n\nprint 2`;
+        expect(findQueryRanges(query)).toEqual([
+            { start: { line: 0, character: 0 }, end: { line: 2, character: 7 } },
+            { start: { line: 4, character: 0 }, end: { line: 4, character: 7 } },
+        ]);
+    });
+
+    it.each([
+        ['comment', '// ```'],
+        ['double-quoted string', 'print "```"'],
+        ['single-quoted string', "print '```'"],
+        ['escaped quote', 'print "escaped \\" ```"'],
+        ['verbatim string with doubled quote', 'print @"escaped "" ```"'],
+    ])('ignores a fence inside a %s before an actual multiline string', (_kind, prefix) => {
+        const query = `${prefix}\n\nprint x=\`\`\`first\n\nlast\`\`\`\n\nprint 2`;
+        expect(findQueryRanges(query)).toEqual([
+            { start: { line: 0, character: 0 }, end: { line: 0, character: prefix.length } },
+            { start: { line: 2, character: 0 }, end: { line: 4, character: 7 } },
+            { start: { line: 6, character: 0 }, end: { line: 6, character: 7 } },
+        ]);
+    });
+
+    it('keeps the rest of the document in an unterminated multiline string', () => {
+        expect(findQueryRanges('print x=~~~first\n\nlast\n\n')).toEqual([
+            { start: { line: 0, character: 0 }, end: { line: 4, character: 0 } },
         ]);
     });
 

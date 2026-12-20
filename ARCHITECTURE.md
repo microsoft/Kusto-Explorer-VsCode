@@ -212,7 +212,7 @@ Features are grouped by responsibility. Key ones:
 | Area | Modules | Responsibility |
 |------|---------|----------------|
 | **Connections** | `connectionManager.ts`, `connectionsPanel.ts`, `connectionStatusBar.ts`, `authentication.ts`, `kustoEndpoints.ts` | Persist clusters/groups (in `globalState`) and per-document cluster/database assignments (in `workspaceState`); render the Connections tree; show the active connection in the status bar; acquire AAD tokens, taking the token scope and sign-in provider (public or sovereign cloud) from the cluster's `/v1/rest/auth/metadata`, with a known-domain table as fallback. |
-| **Query editing** | `queryEditor.ts`, `markdown.ts` | Run/format/copy queries; CodeLens-driven selection; paste transforms; document schema refresh. |
+| **Query editing** | `queryEditor.ts`, `queryRangeScope.ts`, `markdown.ts` | Run/format/copy queries; CodeLens-driven selection; paste transforms; document schema refresh. |
 | **Deep links** | `deepLink.ts`, `deepLinkHandler.ts` | Azure Data Explorer web links (`/clusters/<c>/databases/<d>?query=<base64 gzip>`): the URI handler opens a linked query in a new scratch pad after the user confirms the cluster (never runs it); a command copies a web link for the current query. |
 | **Results** | `resultsViewer.ts`, `dataTableProvider.ts`, `webview.ts`, `webviewHtml.ts`, `html.ts`, `tsv.ts`, `csv.ts` | Display query results in webviews; tabular grid (`simple-datatables`); copy/export (TSV/HTML/markdown clipboard, `.kqr`, CSV file); drag-and-drop as `datatable` expressions. |
 | **Charts** | `chartProvider.ts`, `compositeChartProvider.ts`, `chartEditorProvider.ts`, `plotlyChartProvider.ts`, `graphChartProvider.ts`, `timePivotChartProvider.ts` | Render and edit charts from results; save as `.kqr`; copy as image. |
@@ -221,7 +221,7 @@ Features are grouped by responsibility. Key ones:
 | **Entities** | `entityDefinitionProvider.ts` | Virtual read-only documents (`kusto-entity:` scheme) showing an entity's `CREATE` statement for go-to-definition. |
 | **Import** | `importer.ts`, `importManager.ts`, `kustoExplorerLocalData.ts` | Import connections / scratch pads from a local desktop Kusto Explorer install (desktop only) or from chosen files ("Import from File…", both hosts); export connections as JSON, with secret connection-string keywords (passwords, application keys, tokens) removed. |
 | **Copilot** | `copilot.ts` | Registers language-model tools so Copilot can read schema, run, and diagnose queries. |
-| **Web** | `webServer.ts`, `kustoWebClient.ts`, `kustoResponse.ts` | `IServer` for VS Code for the Web; Kusto REST client on `azure-kusto-data` (one client per request so cancel is scoped); mapping of raw responses to the shapes the C# server returns. |
+| **Web** | `webServer.ts`, `kustoWebClient.ts`, `kustoResponse.ts` | `IServer` for VS Code for the Web; Kusto REST client on `azure-kusto-data` (shared per cluster, with per-request abort signals and lossless large-integer parsing); mapping of raw responses to the shapes the C# server returns. The SDK cancels queries on the service, but aborting a management command only stops the HTTP request. |
 | **Infra** | `server.ts`, `lspServer.ts`, `activation.ts`, `fileStore.ts`, `dotnet.ts`, `clipboard.ts`, `kustoLiteral.ts` | Server seam and LSP client; shared activation; host-independent file storage; .NET runtime discovery; clipboard; KQL literal/identifier helpers. |
 
 **Data model vs. UI component (naming convention):** features are usually split into two cooperating
