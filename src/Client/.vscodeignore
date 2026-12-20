@@ -1,6 +1,8 @@
 # Source files
 features/**/*.ts
+web/**
 *.ts
+scripts/**
 *.mts
 tsconfig.json
 
@@ -10,6 +12,7 @@ node_modules/**
 **/*.map
 .vscode/**
 .vscode-test/**
+.vscode-test-web/**
 **/*.vsix
 
 # Don't include debug symbols
