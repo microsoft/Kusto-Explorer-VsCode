@@ -193,3 +193,45 @@ describe('KustoCodeLensProvider query range caching', () => {
         expect(getQueryRanges).toHaveBeenCalledTimes(2);
     });
 });
+
+describe('KustoCodeLensProvider running query lens', () => {
+    const uri = 'file:///a.kql';
+    // matches getQueryRangeKey for the single range in createRangesResult
+    const rangeKey = `${uri}:0:0:0:${QUERY_TEXT.length}`;
+
+    async function getRunningLensCommands(scopeToActiveQuery: boolean) {
+        const vscode = await import('vscode');
+        const config = vi.spyOn(vscode.workspace, 'getConfiguration').mockReturnValue({
+            get: (key: string, defaultValue?: unknown) =>
+                key === 'editor.showCodeLensForActiveQueryOnly' ? scopeToActiveQuery : defaultValue
+        } as unknown as ReturnType<typeof vscode.workspace.getConfiguration>);
+        try {
+            const server = { getQueryRanges: async () => createRangesResult(uri) } as unknown as IServer;
+            const history = { getMatchingEntry: async () => undefined } as unknown as HistoryManager;
+            const provider = new KustoCodeLensProvider(server, history);
+            provider.setQueryRangeRunning(rangeKey, true);
+
+            const lenses = await provider.provideCodeLenses(createDocument(uri, 1));
+            return lenses
+                .map(lens => lens.command as { title: string; command: string })
+                .filter(command => command.command === 'msKustoExplorer.runQuery.running');
+        } finally {
+            config.mockRestore();
+        }
+    }
+
+    it('offers Cancel on a running query', async () => {
+        const commands = await getRunningLensCommands(false);
+
+        expect(commands).toHaveLength(1);
+        expect(commands[0].title).toContain('Cancel');
+    });
+
+    it('offers Cancel on the indicator kept when the cursor leaves a running query', async () => {
+        // with the CodeLens scoped to the active query and no cursor in it, only the indicator remains
+        const commands = await getRunningLensCommands(true);
+
+        expect(commands).toHaveLength(1);
+        expect(commands[0].title).toContain('Cancel');
+    });
+});
