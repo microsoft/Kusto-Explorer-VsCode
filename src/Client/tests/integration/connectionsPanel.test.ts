@@ -7,12 +7,13 @@ import * as vscode from 'vscode';
 import type { ConnectionManager } from '../../features/connectionManager';
 import { isServer, isServerGroup } from '../../features/connectionManager';
 import type { ServerInfo, ServerGroupInfo } from '../../features/connectionManager';
+import type { IServer } from '../../features/server';
 
-/** Get the extension's exported ConnectionManager instance. */
-async function getConnectionManager(): Promise<ConnectionManager> {
+/** Get the extension's exported ConnectionManager and server instances. */
+async function getExports(): Promise<{ connectionManager: ConnectionManager; server: IServer }> {
     const ext = vscode.extensions.getExtension('ms-kusto.kusto-explorer-vscode')!;
     const exports = ext.isActive ? ext.exports : await ext.activate();
-    return (exports as any).connectionManager as ConnectionManager;
+    return exports as { connectionManager: ConnectionManager; server: IServer };
 }
 
 /** Helper to find a server in the connections data (at root or in a group). */
@@ -43,12 +44,22 @@ function findGroup(cm: ConnectionManager, name: string): ServerGroupInfo | undef
 
 suite('Connections Panel Integration Tests', () => {
     let connectionManager: ConnectionManager;
+    let server: IServer;
+    let serverKindRequests: string[];
 
     suiteSetup(async () => {
-        connectionManager = await getConnectionManager();
+        ({ connectionManager, server } = await getExports());
     });
 
     setup(async () => {
+        // Adding or editing a server asks the language server for the server kind, which runs
+        // `.show version` against the cluster. These clusters are fake, so answer locally.
+        serverKindRequests = [];
+        (server as any).getServerKind = async (connection: string) => {
+            serverKindRequests.push(connection);
+            return { serverKind: 'Engine' };
+        };
+
         // Clear all servers and groups before each test
         const data = connectionManager.getServersAndGroups();
         for (const item of [...data.items]) {
@@ -61,6 +72,8 @@ suite('Connections Panel Integration Tests', () => {
     });
 
     teardown(async () => {
+        delete (server as any).getServerKind;
+
         // Clear all servers and groups after each test
         const data = connectionManager.getServersAndGroups();
         for (const item of [...data.items]) {
@@ -91,6 +104,8 @@ suite('Connections Panel Integration Tests', () => {
         assert.ok(result, 'Server should exist after adding');
         assert.strictEqual(result.server.cluster, 'testcluster.kusto.windows.net');
         assert.strictEqual(result.groupName, undefined, 'Server should be at root level');
+        assert.deepStrictEqual(serverKindRequests, ['https://testcluster.kusto.windows.net']);
+        assert.strictEqual(result.server.serverKind, 'Engine');
     });
 
     test('Remove a server via command', async () => {
@@ -323,6 +338,8 @@ suite('Connections Panel Integration Tests', () => {
         const result = findServer(connectionManager, 'direct.kusto.windows.net');
         assert.ok(result, 'Server should exist');
         assert.strictEqual(result.groupName, 'DirectGroup', 'Server should be in the specified group');
+        assert.deepStrictEqual(serverKindRequests, ['https://direct.kusto.windows.net']);
+        assert.strictEqual(result.server.serverKind, 'Engine');
     });
 
     test('Edit a server connection via command', async () => {
@@ -351,6 +368,8 @@ suite('Connections Panel Integration Tests', () => {
         );
         const result = findServer(connectionManager, 'new.kusto.windows.net');
         assert.ok(result, 'New cluster should exist');
+        assert.deepStrictEqual(serverKindRequests, ['https://new.kusto.windows.net']);
+        assert.strictEqual(result.server.serverKind, 'Engine');
     });
 
     test('Add server cancelled when user dismisses input', async () => {
