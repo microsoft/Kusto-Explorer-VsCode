@@ -98,12 +98,22 @@ internal sealed class LspTestHost : IAsyncDisposable
     /// <summary>
     /// Waits for <paramref name="task"/> for at most the host's request timeout, and names <paramref name="what"/>
     /// in the <see cref="TimeoutException"/> otherwise, so a call that never completes fails the test instead of hanging it.
+    /// The timer starts only once the task exists, so work the call does synchronously before returning it is not
+    /// covered; pass in-process calls as a delegate instead.
     /// </summary>
     public async Task<T> WithinTimeout<T>(Task<T> task, string what)
     {
         await WithinTimeout((Task)task, what);
         return await task;
     }
+
+    /// <summary>
+    /// Runs <paramref name="call"/> on the thread pool and waits as <see cref="WithinTimeout{T}(Task{T}, string)"/> does,
+    /// so a call that stalls synchronously also fails within the timeout. The stalled call keeps its thread.
+    /// </summary>
+    public Task<T> WithinTimeout<T>(Func<Task<T>> call, string what) => WithinTimeout(Task.Run(call), what);
+
+    public Task WithinTimeout(Func<Task> call, string what) => WithinTimeout(Task.Run(call), what);
 
     public async Task WithinTimeout(Task task, string what)
     {
@@ -139,7 +149,7 @@ internal sealed class LspTestHost : IAsyncDisposable
         var id = new Uri(uri);
         if (connect)
         {
-            await WithinTimeout(Documents.UpdateConnectionAsync(id, ClusterName, DatabaseName, ServerKinds.Engine), $"connecting {uri}");
+            await WithinTimeout(() => Documents.UpdateConnectionAsync(id, ClusterName, DatabaseName, ServerKinds.Engine), $"connecting {uri}");
         }
 
         var ready = _target.WaitForDocumentReady(id);

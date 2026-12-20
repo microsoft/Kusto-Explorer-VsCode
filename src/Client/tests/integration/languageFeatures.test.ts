@@ -41,6 +41,21 @@ function sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** Fails if the command has not finished within `ms`; the command itself keeps running. */
+async function commandWithin<T>(ms: number, command: string, ...args: unknown[]): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        return await Promise.race([
+            Promise.resolve(vscode.commands.executeCommand<T>(command, ...args)),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`${command} did not finish within ${Math.round(ms)} ms`)), ms);
+            })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function waitUntil<T>(probe: () => T | undefined, timeoutMs: number, what: string | (() => string)): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -481,20 +496,28 @@ suite('Language Features (real server) Integration Tests', () => {
             completions.slice(since).some(c => c.uri === uri.toString() && c.labels.includes('State')) ? true : undefined;
         const before = changes.length;
         const requested = completions.length;
-        await vscode.commands.executeCommand('editor.action.triggerSuggest');
+        await commandWithin(5000, 'editor.action.triggerSuggest');
         // Whether the widget is showing is not observable through the API; the result the client handed
-        // it is. Wait for that, then accept until the edit arrives: until the widget renders the result,
-        // acceptSelectedSuggestion does nothing.
-        await waitUntil(() => offersState(requested), SETTLE_TIMEOUT_MS, 'a completion result offering State for the suggest widget');
-        const acceptBy = Date.now() + 5000;
+        // it is. Wait for that, then accept until the first change: until the widget renders the result,
+        // acceptSelectedSuggestion does nothing. Which request produced the result is not observed.
+        await waitUntil(() => offersState(requested), SETTLE_TIMEOUT_MS,
+            'a completion result for this document offering State, recorded after the trigger');
+        // A semantic-token refresh can append and delete a space at the end of the line before the accept
+        // (forceRefreshSemanticTokens); any other change is the accept, so it must be State replacing Sta.
+        const end = editor.document.lineAt(0).text.length;
+        const refresh = new Set([`0:${end}-0:${end} " "`, `0:${end}-0:${end + 1} ""`]);
+        const acceptBy = now() + 5000;
         let accepted: typeof changes[number] | undefined;
-        while (!(accepted = changesOf(before).find(c => c.edits.some(e => e.includes('State'))))) {
-            assert.ok(Date.now() < acceptBy, 'the suggest widget did not accept State within 5 s of receiving it');
-            await vscode.commands.executeCommand('acceptSelectedSuggestion');
-            await sleep(100);
+        while (!(accepted = changesOf(before).find(c => c.edits.some(e => !refresh.has(e))))) {
+            const remaining = acceptBy - now();
+            assert.ok(remaining > 0, 'the suggest widget did not accept State within 5 s of receiving it');
+            await commandWithin(remaining, 'acceptSelectedSuggestion');
+            await sleep(Math.min(100, remaining));
         }
-        // When the server refreshes semantic tokens, the extension appends a space and then deletes it
-        // (forceRefreshSemanticTokens), so read the text only after the document stops changing.
+        record['complete:firstChange'] = accepted;
+        assert.deepStrictEqual(accepted.edits, ['0:20-0:23 "State"'], 'the first change after accepting is not State replacing Sta');
+        assert.ok(accepted.at <= acceptBy, `State was accepted at ${accepted.at} ms, after the 5 s deadline at ${acceptBy} ms`);
+        // The refresh can also follow the accept, so read the text only after the document stops changing.
         await waitUntil(() => {
             const all = changesOf(before);
             return now() - all[all.length - 1]!.at >= 500 ? true : undefined;
@@ -504,7 +527,6 @@ suite('Language Features (real server) Integration Tests', () => {
             text: editor.document.getText(),
             caret: `${editor.selection.active.line}:${editor.selection.active.character}`
         };
-        assert.deepStrictEqual(accepted.edits, ['0:20-0:23 "State"']);
         assert.strictEqual(editor.document.getText(), 'StormEvents | where State == "TX"');
         assert.strictEqual(editor.selection.active.character, 25);
 
