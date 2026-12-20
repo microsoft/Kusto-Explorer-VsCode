@@ -43,6 +43,7 @@ export class WebServer extends NullServer {
     private readonly configuredClusterUrls = new Map<string, string>();
     /** Configured default databases by host name, refreshed from connection updates. */
     private readonly clusterDatabases = new Map<string, string>();
+    private readonly schemaLoads = new Map<string, Map<string, Promise<DatabaseInfo | null>>>();
     private readonly documentReady = new vscode.EventEmitter<DocumentReadyNotification>();
 
     constructor(getToken: ClusterTokenProvider, options: WebServerOptions = {}) {
@@ -75,6 +76,7 @@ export class WebServer extends NullServer {
     }
 
     override sendConnectionsUpdated(connections: string[]): void {
+        this.schemaLoads.clear();
         this.clusterUrls.clear();
         this.configuredClusterUrls.clear();
         this.clusterDatabases.clear();
@@ -140,7 +142,34 @@ export class WebServer extends NullServer {
         };
     }
 
-    override async getDatabaseInfo(cluster: string, database: string): Promise<DatabaseInfo | null> {
+    override refreshSchema(cluster: string, database?: string): Promise<void> {
+        const loads = this.schemaLoads.get(cluster);
+        if (database !== undefined) loads?.delete(database);
+        if (database === undefined || !loads?.size) this.schemaLoads.delete(cluster);
+        return Promise.resolve();
+    }
+
+    override getDatabaseInfo(cluster: string, database: string): Promise<DatabaseInfo | null> {
+        // Tree expansion, diagnostics and completion can ask for the same uncached
+        // database concurrently. A refresh must also invalidate the in-flight load.
+        const loads = this.schemaLoads.get(cluster) ?? new Map<string, Promise<DatabaseInfo | null>>();
+        this.schemaLoads.set(cluster, loads);
+        const pending = loads.get(database);
+        if (pending) return pending;
+        const current = (): boolean => this.schemaLoads.get(cluster)?.get(database) === request;
+        const request: Promise<DatabaseInfo | null> = this.loadDatabaseInfo(cluster, database)
+            .then(info => current() ? info : null)
+            .finally(() => {
+                if (current()) {
+                    loads.delete(database);
+                    if (!loads.size) this.schemaLoads.delete(cluster);
+                }
+            });
+        loads.set(database, request);
+        return request;
+    }
+
+    private async loadDatabaseInfo(cluster: string, database: string): Promise<DatabaseInfo> {
         const [identityRows, entities] = await Promise.all([
             this.commandRows(cluster, database, '.show database identity | project DatabaseName, PrettyName'),
             this.commandRows(cluster, database, `.show databases (${kustoBracketedName(database)}) entities`),
