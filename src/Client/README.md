@@ -10,7 +10,7 @@ Edit, run, and chart Kusto queries (KQL) right from VS Code. Explore databases a
    - Add a cluster connection in the **Connections** sidebar (if it doesn't exist yet)
    - Select a database to set the active cluster and database for the focused document
 4. Write a Kusto query (or ask Copilot for help)
-5. Press **F5** to execute the query and view results in the Results panel
+5. Press **F5** or **Shift+Enter** in the query editor to run the query and view results in the Results panel
 6. Use the chart button to visualize your results — customize chart type, axes, legend, and more
 7. Revisit prior queries and results in the **History** sidebar
 
