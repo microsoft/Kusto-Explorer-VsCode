@@ -315,6 +315,7 @@
 {"label":"reverse(value)","kind":3,"sortText":"073_reverse","filterText":"reverse","insertText":"reverse($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
 {"label":"round(number, [precision])","kind":3,"sortText":"073_round","filterText":"round","insertText":"round($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
 {"label":"row_cumsum(term, [restart])","kind":3,"sortText":"073_row_cumsum","filterText":"row_cumsum","insertText":"row_cumsum($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"row_id()","kind":3,"sortText":"073_row_id","filterText":"row_id","insertText":"row_id()"}
 {"label":"row_number([startingIndex], [restart])","kind":3,"sortText":"073_row_number","filterText":"row_number","insertText":"row_number($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
 {"label":"row_rank_dense(term, [restart])","kind":3,"sortText":"073_row_rank_dense","filterText":"row_rank_dense","insertText":"row_rank_dense($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
 {"label":"row_rank_min(term, [restart])","kind":3,"sortText":"073_row_rank_min","filterText":"row_rank_min","insertText":"row_rank_min($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}

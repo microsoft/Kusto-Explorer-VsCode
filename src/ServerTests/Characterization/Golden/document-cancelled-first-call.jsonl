@@ -1,6 +1,6 @@
-{"blocks":1,"feature":"completion","cancelled":"returned nothing","retryMatchesFreshDocument":true}
-{"blocks":1,"feature":"diagnostics","cancelled":"returned nothing","retryMatchesFreshDocument":false}
+{"blocks":1,"feature":"completion","cancelled":"threw","retryMatchesFreshDocument":true}
+{"blocks":1,"feature":"diagnostics","cancelled":"threw","retryMatchesFreshDocument":true}
 {"blocks":1,"feature":"analyzerDiagnostics","cancelled":"threw","retryMatchesFreshDocument":true}
-{"blocks":2,"feature":"completion","cancelled":"returned nothing","retryMatchesFreshDocument":true}
-{"blocks":2,"feature":"diagnostics","cancelled":"returned nothing","retryMatchesFreshDocument":false}
+{"blocks":2,"feature":"completion","cancelled":"threw","retryMatchesFreshDocument":true}
+{"blocks":2,"feature":"diagnostics","cancelled":"threw","retryMatchesFreshDocument":true}
 {"blocks":2,"feature":"analyzerDiagnostics","cancelled":"threw","retryMatchesFreshDocument":true}
