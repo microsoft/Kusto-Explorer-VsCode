@@ -10,7 +10,7 @@ import { startWorker } from '../../web/language/worker.ts';
 
 // Exercise the real typed client. Only the nested worker is simulated so that
 // we can stop a reply between a mutation and the next read.
-function host(t, intercept) {
+function host(t, intercept, capabilities = ['setGlobals', 'setDocumentContext', 'getDiagnostics']) {
     const workers = [];
     const messages = [];
     class Worker extends EventTarget {
@@ -36,7 +36,7 @@ function host(t, intercept) {
             if (intercept?.(this, op, id, params)) return;
             if (op === 'setDocumentContext') this.contexts.set(params.uri, params.database);
             if (op === 'closeDocument') this.contexts.delete(params.uri);
-            const result = op === 'handshake' ? { ...params, capabilities: ['setGlobals', 'setDocumentContext'] }
+            const result = op === 'handshake' ? { ...params, capabilities }
                 : op === 'getDiagnostics' ? [{ message: this.contexts.get(params.uri) }] : params;
             this.send({ id, ok: true, result });
         }
@@ -57,7 +57,7 @@ function host(t, intercept) {
 const databases = ['A', 'B'].map(name => ({ name, tables: [] }));
 const cluster = 'cluster.example';
 const snapshot = (name, entries = databases) => ({
-    uri: 'file:///query.kql', version: 1, text: () => 'T', current: () => true,
+    uri: 'file:///query.kql', version: 1, operation: 'getDiagnostics', text: () => 'T', current: () => true,
     cluster, database: entries.find(db => db.name === name),
     schema: { domain: '.example', serverKind: 'Engine', clusters: [{ name: cluster, databases: entries }] },
 });
@@ -153,15 +153,104 @@ test('unsupported metadata never triggers a legacy read', async t => {
 });
 
 test.for(['setGlobals', 'setDocumentContext'])('requires %s before writing globals', async (missing, t) => {
-    const capabilities = ['setGlobals', 'setDocumentContext', 'setSchema'].filter(name => name !== missing);
-    const { manager, messages } = host(t, (worker, op, id) => {
-        if (op === 'handshake') {
-            worker.send({ id, ok: true, result: { protocol: { major: 1, minor: 0 }, capabilities } });
-            return true;
-        }
-    });
+    const capabilities = ['setGlobals', 'setDocumentContext', 'getDiagnostics', 'setSchema'].filter(name => name !== missing);
+    const { manager, messages } = host(t, undefined, capabilities);
     await assert.rejects(manager.read(snapshot('A'), read), { message: `Kusto worker does not support ${missing}.` });
     assert.deepEqual(messages, [[1, 'handshake']]);
+});
+
+const editorReads = {
+    getQuickInfo: (doc, timeoutMs) => doc.getQuickInfo(0, { version: doc.version, timeoutMs }),
+    getClassifications: (doc, timeoutMs) => doc.getClassifications(0, 1, { version: doc.version, timeoutMs }),
+    getOutlines: (doc, timeoutMs) => doc.getOutlines({ version: doc.version, timeoutMs }),
+};
+
+test.for(Object.keys(editorReads))('missing %s does not send an unsupported operation or disable diagnostics', async (operation, t) => {
+    const { manager, messages } = host(t);
+    await assert.rejects(manager.read({ ...snapshot('A'), operation }, editorReads[operation]),
+        { message: `Kusto worker does not support ${operation}.` });
+    assert.deepEqual(messages, [[1, 'handshake']]);
+    assert.deepEqual(await manager.read(snapshot('A'), read), [{ message: 'A' }]);
+});
+
+test.for(['getQuickInfo', 'getClassifications'])('%s drops a late answer after a database switch', async (operation, t) => {
+    const held = Promise.withResolvers();
+    const versions = [];
+    const { manager, messages } = host(t, (worker, op, id, params) => {
+        if (op === operation) {
+            versions.push(params.version);
+            const database = worker.contexts.get(params.uri);
+            const result = op === 'getQuickInfo' ? { items: [{ kind: 'Table', text: database }] }
+                : [{ start: params.start, end: params.end, kind: database === 'A' ? 'Table' : 'Function' }];
+            const reply = () => worker.send({ id, ok: true, result });
+            if (database === 'A') held.resolve(reply);
+            else reply();
+            return true;
+        }
+    }, ['setGlobals', 'setDocumentContext', operation]);
+    let selected = 'A';
+    const first = manager.read({ ...snapshot('A'), operation, current: () => selected === 'A' }, editorReads[operation]);
+    const release = await held.promise;
+    selected = 'B';
+    const next = manager.read({ ...snapshot('B'), operation }, editorReads[operation]);
+    release();
+    assert.equal(await first, undefined);
+    assert.deepEqual(await next, operation === 'getQuickInfo' ? { items: [{ kind: 'Table', text: 'B' }] }
+        : [{ start: 0, end: 1, kind: 'Function' }]);
+    assert.deepEqual(versions, [1, 1]);
+    assert.deepEqual(messages.slice(-2), [[1, 'setDocumentContext'], [1, operation]]);
+});
+
+test('outlines need no schema and suppress obsolete document versions', async t => {
+    const held = Promise.withResolvers();
+    const { manager, messages } = host(t, (worker, op, id, params) => {
+        if (op === 'getOutlines') {
+            const result = [{ start: 0, end: params.version === 1 ? 3 : 4, collapsedText: 'T' }];
+            const reply = () => worker.send({ id, ok: true, result });
+            if (params.version === 1) held.resolve(reply);
+            else reply();
+            return true;
+        }
+    }, ['getOutlines']);
+    let version = 1;
+    const input = { uri: 'file:///fold.kql', operation: 'getOutlines', version, text: () => 'T\nx', current: () => version === 1 };
+    const first = manager.read(input, editorReads.getOutlines);
+    const release = await held.promise;
+    version++;
+    release();
+    assert.equal(await first, undefined);
+    const fresh = await manager.read({ ...input, version, text: () => 'T\nxy', current: () => true }, editorReads.getOutlines);
+    assert.deepEqual(fresh, [{ start: 0, end: 4, collapsedText: 'T' }]);
+    assert.deepEqual(messages.map(([, op]) => op), ['handshake', 'openDocument', 'getOutlines', 'updateDocument', 'getOutlines']);
+});
+
+test('cancelling a pending hover detaches the caller and a reopened URI uses a fresh handle', async t => {
+    const held = Promise.withResolvers();
+    const { manager, messages } = host(t, (worker, op, id, params) => {
+        if (op === 'getQuickInfo') {
+            const database = worker.contexts.get(params.uri);
+            const reply = () => worker.send({ id, ok: true, result: { items: [{ kind: 'Database', text: database }] } });
+            if (database === 'A') held.resolve(reply);
+            else reply();
+            return true;
+        }
+    }, ['setGlobals', 'setDocumentContext', 'getQuickInfo']);
+    const a = { ...snapshot('A'), operation: 'getQuickInfo' };
+    let cancel;
+    const dispose = vi.fn();
+    const token = { onCancellationRequested(listener) { cancel = listener; return { dispose }; } };
+    const first = waitForCaller(token, current => manager.read({ ...a, current }, editorReads.getQuickInfo));
+    const release = await held.promise;
+    cancel();
+    assert.equal(await first, undefined);
+    assert.equal(dispose.mock.calls.length, 1);
+    const close = manager.close(a.uri);
+    const next = manager.read({ ...snapshot('B'), operation: 'getQuickInfo' }, editorReads.getQuickInfo);
+    release();
+    await close;
+    assert.deepEqual(await next, { items: [{ kind: 'Database', text: 'B' }] });
+    assert.deepEqual(messages.slice(-5).map(([, op]) => op),
+        ['closeDocument', 'setGlobals', 'openDocument', 'setDocumentContext', 'getQuickInfo']);
 });
 
 test('a refused schema cannot publish the previous database; another valid request can proceed', async t => {

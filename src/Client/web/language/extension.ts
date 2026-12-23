@@ -5,7 +5,8 @@ import * as vscode from 'vscode';
 import type { CompletionResult, Diagnostic } from '@kusto/language-service-wasm/protocol';
 import type { LanguageDocument } from '@kusto/language-service-wasm/service';
 import { activate as activateWeb } from '../../extension.web';
-import { waitForCaller, WebLanguageManager } from './manager';
+import { foldingRanges, hover, legend, semanticTokens } from './editorReads';
+import { waitForCaller, WebLanguageManager, type SemanticOperation } from './manager';
 import { sameSchema, type WebSchema } from './schema';
 import { startWorker } from './worker';
 
@@ -63,6 +64,7 @@ export async function activate(context: vscode.ExtensionContext) {
     const worker = vscode.Uri.joinPath(context.extensionUri, 'dist', 'web', 'language', 'worker.mjs');
     const manager = new WebLanguageManager(options => startWorker(worker.toString(), options));
     const markers = vscode.languages.createDiagnosticCollection('kusto');
+    const tokensChanged = new vscode.EventEmitter<void>();
     const timers = new Map<vscode.TextDocument, ReturnType<typeof setTimeout>>();
     let disposed = false;
     const report = (error: unknown) => {
@@ -90,26 +92,44 @@ export async function activate(context: vscode.ExtensionContext) {
         };
     }
 
-    async function read<T>(document: vscode.TextDocument, query: (doc: LanguageDocument, timeoutMs: number) => Promise<T>,
-        publish: (value: T) => void, token?: vscode.CancellationToken): Promise<void> {
+    async function read<T, R>(document: vscode.TextDocument, operation: SemanticOperation | 'getOutlines',
+        query: (doc: LanguageDocument, timeoutMs: number) => Promise<T>, convert: (value: T) => R,
+        token?: vscode.CancellationToken): Promise<R | undefined> {
         if (disposed || document.isClosed) return;
         const uri = document.uri.toString();
         const version = document.version;
-        const connection = connections.getSavedDocumentConnection(uri);
-        const { cluster, database } = connection ?? {};
-        await waitForCaller(token, async active => {
+        const text = () => document.getText();
+        return waitForCaller(token, async active => {
             const current = () => active() && !disposed && !document.isClosed && document.version === version
-                && connections.getSavedDocumentConnection(uri) === connection;
+                && !token?.isCancellationRequested;
+            if (operation === 'getOutlines') {
+                const result = await manager.read({ uri, version, operation, text, current }, query);
+                return result !== undefined && current() ? convert(result) : undefined;
+            }
+            const connection = connections.getSavedDocumentConnection(uri);
+            const { cluster, database } = connection ?? {};
+            const selected = () => current() && connections.getSavedDocumentConnection(uri) === connection;
             const info = cluster && database ? await selectedDatabase(cluster, database) : null;
-            if (!current()) return;
+            if (!selected()) return;
             if (info === undefined) throw new Error('Failed to load the selected database schema.');
             const schema = captureSchema(cluster);
-            const valid = () => current() && (!cluster || !database || connections.getDatabaseInfo(cluster, database) === info);
+            const valid = () => selected() && (!cluster || !database || connections.getDatabaseInfo(cluster, database) === info);
             const result = await manager.read({
-                uri, version, schema, cluster: cluster ?? null, database: info, text: () => document.getText(), current: valid,
+                uri, version, operation, schema, cluster: cluster ?? null, database: info, text, current: valid,
             }, query);
-            if (result !== undefined && valid() && sameSchema(schema, captureSchema(cluster))) publish(result);
-        }).catch(report);
+            if (result !== undefined && valid() && sameSchema(schema, captureSchema(cluster))) return convert(result);
+        }).catch(error => {
+            report(error);
+            return undefined;
+        });
+    }
+
+    function classify(document: vscode.TextDocument, range: vscode.Range | undefined, token: vscode.CancellationToken) {
+        const start = range ? document.offsetAt(range.start) : 0;
+        const end = document.offsetAt(range?.end ?? document.lineAt(document.lineCount - 1).range.end);
+        return read(document, 'getClassifications',
+            (doc, timeoutMs) => doc.getClassifications(start, end, { version: doc.version, timeoutMs }),
+            items => semanticTokens(document, items, start, end), token);
     }
 
     function schedule(document: vscode.TextDocument) {
@@ -118,37 +138,62 @@ export async function activate(context: vscode.ExtensionContext) {
         clearTimeout(timers.get(document));
         timers.set(document, setTimeout(() => {
             timers.delete(document);
-            void read(document, (doc, timeoutMs) => doc.getDiagnostics({ timeoutMs }),
+            void read(document, 'getDiagnostics', (doc, timeoutMs) => doc.getDiagnostics({ timeoutMs }),
                 items => markers.set(document.uri, diagnostics(document, items)));
         }, 250));
     }
 
-    context.subscriptions.push(manager, markers, new vscode.Disposable(() => {
+    context.subscriptions.push(manager, markers, tokensChanged, new vscode.Disposable(() => {
         disposed = true;
         for (const timer of timers.values()) clearTimeout(timer);
         timers.clear();
     }));
     context.subscriptions.push(vscode.languages.registerCompletionItemProvider('kusto', {
-        async provideCompletionItems(document, position, token) {
+        provideCompletionItems(document, position, token) {
             const offset = document.offsetAt(position);
-            let items: vscode.CompletionItem[] | undefined;
-            await read(document, (doc, timeoutMs) => doc.getCompletions(offset, { timeoutMs }),
+            return read(document, 'getCompletions', (doc, timeoutMs) => doc.getCompletions(offset, { timeoutMs }),
                 result => {
                     if (result.uri !== document.uri.toString() || result.version !== document.version) {
                         throw new Error('Worker returned completions for a different document or version.');
                     }
-                    items = completions(document, result);
+                    return completions(document, result);
                 }, token);
-            return items;
         },
     }, ...triggers));
+    function refreshBindings() {
+        vscode.workspace.textDocuments.forEach(schedule);
+        tokensChanged.fire();
+    }
+
     context.subscriptions.push(
+        vscode.languages.registerDocumentSemanticTokensProvider('kusto', {
+            onDidChangeSemanticTokens: tokensChanged.event,
+            provideDocumentSemanticTokens: (document, token) => classify(document, undefined, token),
+        }, legend),
+        vscode.languages.registerDocumentRangeSemanticTokensProvider('kusto', {
+            onDidChangeSemanticTokens: tokensChanged.event,
+            provideDocumentRangeSemanticTokens: classify,
+        }, legend),
+        vscode.languages.registerHoverProvider('kusto', {
+            provideHover(document, position, token) {
+                const offset = document.offsetAt(position);
+                return read(document, 'getQuickInfo',
+                    (doc, timeoutMs) => doc.getQuickInfo(offset, { version: doc.version, timeoutMs }), hover, token);
+            },
+        }),
+        vscode.languages.registerFoldingRangeProvider('kusto', {
+            provideFoldingRanges(document, _context, token) {
+                return read(document, 'getOutlines',
+                    (doc, timeoutMs) => doc.getOutlines({ version: doc.version, timeoutMs }),
+                    items => foldingRanges(document, items), token);
+            },
+        }),
         vscode.workspace.onDidOpenTextDocument(schedule),
         vscode.workspace.onDidChangeTextDocument(event => {
             if (event.contentChanges.length) schedule(event.document);
         }),
         vscode.workspace.onDidChangeConfiguration(event => {
-            if (event.affectsConfiguration('msKustoExplorer.defaultDomain')) vscode.workspace.textDocuments.forEach(schedule);
+            if (event.affectsConfiguration('msKustoExplorer.defaultDomain')) refreshBindings();
         }),
         vscode.workspace.onDidCloseTextDocument(document => {
             if (document.languageId !== 'kusto') return;
@@ -162,9 +207,10 @@ export async function activate(context: vscode.ExtensionContext) {
             if (document) {
                 manager.resume();
                 schedule(document);
+                tokensChanged.fire();
             }
         }),
-        connections.registerOnServersAndGroupsChanged(() => vscode.workspace.textDocuments.forEach(schedule)),
+        connections.registerOnServersAndGroupsChanged(refreshBindings),
     );
     vscode.workspace.textDocuments.forEach(schedule);
     return features;
