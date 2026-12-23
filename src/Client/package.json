@@ -654,6 +654,11 @@
         "when": "editorLangId == kusto && !msKustoExplorer.isEntityDefinition"
       },
       {
+        "command": "msKustoExplorer.runQuery",
+        "key": "shift+enter",
+        "when": "editorTextFocus && editorLangId == kusto && !msKustoExplorer.isEntityDefinition && !suggestWidgetVisible"
+      },
+      {
         "command": "editor.action.triggerSuggest",
         "key": "ctrl+space",
         "when": "editorLangId == kusto"
