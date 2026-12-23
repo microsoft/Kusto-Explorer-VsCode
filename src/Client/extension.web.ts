@@ -23,12 +23,13 @@ const SET_TEST_TOKEN_COMMAND = 'msKustoExplorer.test.setAccessToken';
 
 export interface WebActivatedFeatures extends ActivatedFeatures {
     server: WebServer;
+    outputChannel: vscode.OutputChannel;
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<WebActivatedFeatures> {
     const outputChannel = vscode.window.createOutputChannel('Kusto');
-    outputChannel.appendLine('Running in VS Code for the Web (experimental): queries run directly against Kusto; '
-        + 'IntelliSense, diagnostics and formatting need the desktop extension.');
+    context.subscriptions.push(outputChannel);
+    outputChannel.appendLine('Running in VS Code for the Web (experimental): queries run directly against Kusto.');
 
     let testToken: string | undefined;
     if (context.extensionMode === vscode.ExtensionMode.Test) {
@@ -55,7 +56,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<WebAct
     ]);
 
     const features = await activateFeatures(context, server, { scratchPadStore, historyStore });
-    return { ...features, server };
+    return { ...features, server, outputChannel };
 }
 
 export function deactivate(): void {}

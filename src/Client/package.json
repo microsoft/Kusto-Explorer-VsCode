@@ -43,6 +43,8 @@
     "package:version": "npm run prepackage && vsce package --no-update-package-json $VERSION",
     "publish": "vsce publish",
     "compile-web": "node scripts/build-web.mjs",
+    "compile-web:wasm": "tsc --noEmit -p web/language && node scripts/build-web.mjs --wasm",
+    "test:web:wasm": "npm run compile-web:wasm && vitest run --config tests/web/vitest.config.mjs && npm run copy-media && node tests/web/runTest.mjs --wasm",
     "watch-web": "node scripts/build-web.mjs --watch",
     "test:web": "npm run compile-web && npm run copy-media && node tests/web/runTest.mjs",
     "copy-media": "node scripts/copy-media.mjs"

@@ -254,6 +254,21 @@ describe('WebServer schema and connections', () => {
         expect(calls.every(c => c.db === "it's")).toBe(true);
     });
 
+    it('shares schema loads but never returns data superseded by a refresh', async () => {
+        const stale = Promise.withResolvers<unknown>();
+        const { server, calls } = createServer(call =>
+            call.text.includes('identity') && calls.length === 1 ? stale.promise : v1([], []));
+        const first = server.getDatabaseInfo('help.kusto.windows.net', 'Samples');
+        const joined = server.getDatabaseInfo('help.kusto.windows.net', 'Samples');
+        await vi.waitFor(() => expect(calls).toHaveLength(2));
+        await server.refreshSchema('help.kusto.windows.net', 'Samples');
+        const current = await server.getDatabaseInfo('help.kusto.windows.net', 'Samples');
+        expect(current?.name).toBe('Samples');
+        stale.resolve(v1(['DatabaseName'], [['Old']]));
+        expect(await Promise.all([first, joined])).toEqual([null, null]);
+        expect(calls).toHaveLength(4);
+    });
+
     it('propagates schema failures so callers can report them', async () => {
         const { server } = createServer(() => { throw new Error('Forbidden'); });
         await expect(server.getServerInfo('help.kusto.windows.net', null)).rejects.toThrow('Forbidden');

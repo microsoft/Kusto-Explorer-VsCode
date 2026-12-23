@@ -116,8 +116,38 @@ The one exception is **VS Code for the Web** (vscode.dev, github.dev, Codespaces
 where the .NET server cannot run. There, `WebServer`
 ([src/Client/features/webServer.ts](src/Client/features/webServer.ts)) extends `NullServer`: it runs
 queries, decodes connections, loads schema and splits query ranges by calling the Kusto REST API
-directly, and every Kusto.Language-dependent feature (completion, diagnostics, formatting, semantic
-tokens, entity definitions) keeps the `NullServer` defaults. See §3.1.
+directly. The default web build has no language engine. The opt-in WebAssembly build below adds
+completion, diagnostics, semantic highlighting, hover and folding. Formatting and entity definitions
+still need desktop.
+
+### WebAssembly language build
+
+From `src/Client`, install a compatible `@kusto/language-service-wasm` producer artifact with
+`npm install --no-save <path-to-tarball>` after `npm ci`. The typed service and worker must support
+`setGlobals` and `setDocumentContext`. Highlighting, hover and folding require `getClassifications`,
+`getQuickInfo` and `getOutlines`, respectively. Run `npm run test:web:wasm` to type-check
+and bundle the web entry, exercise the worker lifecycle and run the offline language suite in
+Chromium. `npm run compile-web:wasm` builds just the extension and worker. The ordinary web build
+removes the opt-in runtime assets. Do not ship a local prototype or pin a private tarball.
+
+`web/language/extension.ts` registers VS Code providers after shared web activation. The extension
+host starts the package's typed service and owns a disposable child worker. Its classic bootstrap
+imports the public worker module at an absolute URL; the engine never runs on the shared extension
+host. Serve the module and its sibling runtime assets together, with WebAssembly MIME support.
+
+`WebLanguageManager` serializes global replacements, per-document context, text synchronization and
+reads. The web adapter uses configured clusters and cached database names; a selected database adds
+its tables, functions, views, stored results, entity groups and graph metadata to the next full
+replacement. Other databases remain open by name until selected. Only acknowledged details are reused,
+and a refreshed cache entry replaces the old identity. Each document selects its own cluster and
+database without changing its text version. The domain and server kind are worker-wide settings.
+Full and range token providers use the desktop semantic categories and leave lexical coloring to
+the grammar. Hover renders escaped item text without repeating diagnostics. The worker does not
+return a hover span, so VS Code selects the range. Folding uses document text alone, including
+when schema binding fails. VS Code's folding API takes inclusive line ranges, not collapsed text.
+A stale or cancelled request cannot publish. A worker failure permits one bounded
+replacement; after failed recovery, reselect a connection to retry.
+Query execution stays on the existing REST path.
 
 ### A note on history: from "an LSP server" to "a VS Code extension"
 

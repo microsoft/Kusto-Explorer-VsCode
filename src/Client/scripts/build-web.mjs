@@ -6,17 +6,30 @@
 // Usage: node scripts/build-web.mjs [--watch]
 
 import * as esbuild from 'esbuild';
-import { readFileSync } from 'node:fs';
+import { cpSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const outfile = `${root}dist/web/extension.js`;
 const watch = process.argv.includes('--watch');
+const wasm = process.argv.includes('--wasm');
+
+// Never ship assets left behind by a previous opt-in build.
+const language = join(root, 'dist', 'web', 'language');
+rmSync(language, { recursive: true, force: true });
+if (wasm) {
+    const worker = fileURLToPath(import.meta.resolve('@kusto/language-service-wasm/worker'));
+    const source = dirname(worker);
+    for (const file of ['worker.mjs', 'engine.mjs', '_framework', 'EULA-agreement.txt', 'THIRD-PARTY-NOTICES.txt']) {
+        cpSync(join(source, file), join(language, file), { recursive: true });
+    }
+}
 
 /** @type {esbuild.BuildOptions} */
 const options = {
     absWorkingDir: root,
-    entryPoints: ['extension.web.ts'],
+    entryPoints: [wasm ? 'web/language/extension.ts' : 'extension.web.ts'],
     bundle: true,
     outfile,
     format: 'cjs',
