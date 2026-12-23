@@ -7,12 +7,15 @@ import * as vscode from 'vscode';
 import type { ConnectionManager } from '../../features/connectionManager';
 import { isServer, isServerGroup } from '../../features/connectionManager';
 import type { ServerInfo, ServerGroupInfo } from '../../features/connectionManager';
+import type { IServer } from '../../features/server';
+import { installOfflineServerStubs } from './offlineServerStubs';
+import type { OfflineServerStubs } from './offlineServerStubs';
 
-/** Get the extension's exported ConnectionManager instance. */
-async function getConnectionManager(): Promise<ConnectionManager> {
+/** Get the extension's exported ConnectionManager and server instances. */
+async function getExports(): Promise<{ connectionManager: ConnectionManager; server: IServer }> {
     const ext = vscode.extensions.getExtension('ms-kusto.kusto-explorer-vscode')!;
     const exports = ext.isActive ? ext.exports : await ext.activate();
-    return (exports as any).connectionManager as ConnectionManager;
+    return exports as { connectionManager: ConnectionManager; server: IServer };
 }
 
 /** Helper to find a server in the connections data (at root or in a group). */
@@ -41,34 +44,56 @@ function findGroup(cm: ConnectionManager, name: string): ServerGroupInfo | undef
     return undefined;
 }
 
+/** Helper to remove all servers and groups. */
+async function removeAllConnections(cm: ConnectionManager): Promise<void> {
+    for (const item of [...cm.getServersAndGroups().items]) {
+        if (isServerGroup(item)) {
+            await cm.removeServerGroup(item.name);
+        } else if (isServer(item)) {
+            await cm.removeServer(item.cluster);
+        }
+    }
+}
+
 suite('Connections Panel Integration Tests', () => {
     let connectionManager: ConnectionManager;
+    let stubs: OfflineServerStubs | undefined;
 
     suiteSetup(async () => {
-        connectionManager = await getConnectionManager();
+        const exports = await getExports();
+        connectionManager = exports.connectionManager;
+
+        // Adding or editing a server asks the language server for the server kind, which runs
+        // `.show version` against the cluster, and every change sends it the connection list.
+        // These clusters are fake, so both are answered locally for the whole suite.
+        stubs = installOfflineServerStubs(exports.server);
+        assert.ok(
+            stubs.isInstalledOn((connectionManager as any).server),
+            'The connection manager should use the stubbed server'
+        );
     });
 
     setup(async () => {
-        // Clear all servers and groups before each test
-        const data = connectionManager.getServersAndGroups();
-        for (const item of [...data.items]) {
-            if (isServerGroup(item)) {
-                await connectionManager.removeServerGroup(item.name);
-            } else if (isServer(item)) {
-                await connectionManager.removeServer(item.cluster);
-            }
-        }
+        await removeAllConnections(connectionManager);
+        stubs!.reset();
     });
 
     teardown(async () => {
-        // Clear all servers and groups after each test
-        const data = connectionManager.getServersAndGroups();
-        for (const item of [...data.items]) {
-            if (isServerGroup(item)) {
-                await connectionManager.removeServerGroup(item.name);
-            } else if (isServer(item)) {
-                await connectionManager.removeServer(item.cluster);
+        await removeAllConnections(connectionManager);
+    });
+
+    suiteTeardown(async () => {
+        // Mocha runs this even when suiteSetup fails, so it must cope with a partial setup.
+        try {
+            if (connectionManager) {
+                await removeAllConnections(connectionManager);
+                assert.deepStrictEqual(
+                    connectionManager.getConfiguredConnections(), [],
+                    'No fake connection should outlive the suite'
+                );
             }
+        } finally {
+            stubs?.restore();
         }
     });
 
@@ -91,6 +116,9 @@ suite('Connections Panel Integration Tests', () => {
         assert.ok(result, 'Server should exist after adding');
         assert.strictEqual(result.server.cluster, 'testcluster.kusto.windows.net');
         assert.strictEqual(result.groupName, undefined, 'Server should be at root level');
+        assert.deepStrictEqual(stubs!.serverKindRequests, ['https://testcluster.kusto.windows.net']);
+        assert.deepStrictEqual(stubs!.publishedConnections, [['testcluster.kusto.windows.net']]);
+        assert.strictEqual(result.server.serverKind, 'Engine');
     });
 
     test('Remove a server via command', async () => {
@@ -323,6 +351,9 @@ suite('Connections Panel Integration Tests', () => {
         const result = findServer(connectionManager, 'direct.kusto.windows.net');
         assert.ok(result, 'Server should exist');
         assert.strictEqual(result.groupName, 'DirectGroup', 'Server should be in the specified group');
+        assert.deepStrictEqual(stubs!.serverKindRequests, ['https://direct.kusto.windows.net']);
+        assert.deepStrictEqual(stubs!.publishedConnections, [[], ['direct.kusto.windows.net']]);
+        assert.strictEqual(result.server.serverKind, 'Engine');
     });
 
     test('Edit a server connection via command', async () => {
@@ -351,6 +382,9 @@ suite('Connections Panel Integration Tests', () => {
         );
         const result = findServer(connectionManager, 'new.kusto.windows.net');
         assert.ok(result, 'New cluster should exist');
+        assert.deepStrictEqual(stubs!.serverKindRequests, ['https://new.kusto.windows.net']);
+        assert.deepStrictEqual(stubs!.publishedConnections, [['old.kusto.windows.net'], ['new.kusto.windows.net']]);
+        assert.strictEqual(result.server.serverKind, 'Engine');
     });
 
     test('Add server cancelled when user dismisses input', async () => {
