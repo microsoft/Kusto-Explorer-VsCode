@@ -656,7 +656,7 @@
       {
         "command": "msKustoExplorer.runQuery",
         "key": "shift+enter",
-        "when": "editorTextFocus && editorLangId == kusto && !msKustoExplorer.isEntityDefinition"
+        "when": "editorTextFocus && editorLangId == kusto && !msKustoExplorer.isEntityDefinition && !suggestWidgetVisible"
       },
       {
         "command": "editor.action.triggerSuggest",
