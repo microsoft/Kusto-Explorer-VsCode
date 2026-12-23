@@ -122,7 +122,8 @@ completion and diagnostics; formatting, semantic tokens and entity definitions s
 ### WebAssembly language build
 
 From `src/Client`, install a compatible `@kusto/language-service-wasm` producer artifact with
-`npm install --no-save <path-to-tarball>` after `npm ci`. Run `npm run test:web:wasm` to type-check
+`npm install --no-save <path-to-tarball>` after `npm ci`. The typed service and worker must support
+`setGlobals` and `setDocumentContext`. Run `npm run test:web:wasm` to type-check
 and bundle the web entry, exercise the worker lifecycle and run the offline language suite in
 Chromium. `npm run compile-web:wasm` builds just the extension and worker. The ordinary web build
 removes the opt-in runtime assets. Do not ship a local prototype or pin a private tarball.
@@ -132,9 +133,13 @@ host starts the package's typed service and owns a disposable child worker. Its 
 imports the public worker module at an absolute URL; the engine never runs on the shared extension
 host. Serve the module and its sibling runtime assets together, with WebAssembly MIME support.
 
-Protocol 1.0 binds one database's tables and columns at a time. `WebLanguageManager` serializes
-schema binding, document synchronization and each read, reusing the connection cache and acknowledged
-document versions. A stale or cancelled request cannot publish. A worker failure permits one bounded
+`WebLanguageManager` serializes global replacements, per-document context, text synchronization and
+reads. The web adapter uses configured clusters and cached database names; a selected database adds
+its tables, functions, views, stored results, entity groups and graph metadata to the next full
+replacement. Other databases remain open by name until selected. Only acknowledged details are reused,
+and a refreshed cache entry replaces the old identity. Each document selects its own cluster and
+database without changing its text version. The domain and server kind are worker-wide settings.
+A stale or cancelled request cannot publish. A worker failure permits one bounded
 replacement; after failed recovery, reselect a connection to retry.
 Query execution stays on the existing REST path.
 

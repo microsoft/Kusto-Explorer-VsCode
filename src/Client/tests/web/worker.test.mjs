@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { resolveObjectURL } from 'node:buffer';
 import { test, vi } from 'vitest';
+import { buildDatabaseInfo } from '../../features/kustoResponse.ts';
 import { waitForCaller, WebLanguageManager } from '../../web/language/manager.ts';
 import { startWorker } from '../../web/language/worker.ts';
 
@@ -19,6 +20,7 @@ function host(t, intercept) {
             workers.push(this);
             this.id = workers.length;
             this.stopped = false;
+            this.contexts = new Map();
             setImmediate(() => {
                 this.ready = true;
                 this.send({ type: 'ready' });
@@ -31,9 +33,11 @@ function host(t, intercept) {
             assert.ok(this.ready, 'typed service posted before worker import completed');
             const { id, op, params } = JSON.parse(json);
             messages.push([this.id, op]);
-            if (intercept?.(this, op, id)) return;
-            const result = op === 'getDiagnostics' ? [{ message: this.database }] : params;
-            if (op === 'setSchema') this.database = params.database.name;
+            if (intercept?.(this, op, id, params)) return;
+            if (op === 'setDocumentContext') this.contexts.set(params.uri, params.database);
+            if (op === 'closeDocument') this.contexts.delete(params.uri);
+            const result = op === 'handshake' ? { ...params, capabilities: ['setGlobals', 'setDocumentContext'] }
+                : op === 'getDiagnostics' ? [{ message: this.contexts.get(params.uri) }] : params;
             this.send({ id, ok: true, result });
         }
         terminate() {
@@ -50,27 +54,120 @@ function host(t, intercept) {
     return { manager, workers, messages };
 }
 
-const snapshot = name => ({
-    uri: 'file:///query.kql', version: 1, database: { name, tables: [] }, text: () => 'T', current: () => true,
+const databases = ['A', 'B'].map(name => ({ name, tables: [] }));
+const cluster = 'cluster.example';
+const snapshot = (name, entries = databases) => ({
+    uri: 'file:///query.kql', version: 1, text: () => 'T', current: () => true,
+    cluster, database: entries.find(db => db.name === name),
+    schema: { domain: '.example', serverKind: 'Engine', clusters: [{ name: cluster, databases: entries }] },
 });
 const read = (doc, timeoutMs) => doc.getDiagnostics({ timeoutMs });
 
-test('waits for ready, requests fresh answers and rebinds before each database change', async t => {
+test('shares globals but binds each document, including after switches, disconnect and reopen', async t => {
     const { manager, messages } = host(t);
     const a = snapshot('A');
-    const first = manager.read(a, read);
-    const answers = await Promise.all([first, manager.read(a, read), manager.read(snapshot('B'), read)]);
-    assert.deepEqual(answers.map(items => items[0].message), ['A', 'A', 'B']);
+    const b = { ...snapshot('B'), uri: 'file:///other.kql' };
+    const answers = await Promise.all([a, b, a, snapshot('B'), b, { ...a, cluster: null, database: null }]
+        .map(input => manager.read(input, read)));
+    assert.deepEqual(answers.map(items => items[0].message), ['A', 'B', 'A', 'B', 'B', null]);
     await manager.close(a.uri);
+    assert.deepEqual(await manager.read(a, read), [{ message: 'A' }]);
+    const ops = messages.map(([, op]) => op);
+    assert.equal(ops.filter(op => op === 'setGlobals').length, 2);
+    assert.equal(ops.filter(op => op === 'getDiagnostics').length, 7);
+    assert.deepEqual(ops.slice(-4), ['closeDocument', 'openDocument', 'setDocumentContext', 'getDiagnostics']);
+    assert.ok(!ops.includes('setSchema'));
+});
+
+test('projects cached REST metadata and promotes databases without dropping confirmed members', async t => {
+    const globals = [];
+    const { manager } = host(t, (_, op, _id, params) => {
+        if (op === 'setGlobals') globals.push(params);
+    });
+    const info = buildDatabaseInfo('A', {
+        identity: { DatabaseName: 'A', PrettyName: 'Alias' },
+        entities: [
+            { EntityType: 'Table', EntityName: 'T', CslOutputSchema: 'Id:long', DocString: 'values', Folder: 'UI' },
+            { EntityType: 'ExternalTable', EntityName: 'Ext', CslOutputSchema: 'Key:guid' },
+            { EntityType: 'MaterializedView', EntityName: 'MV', CslOutputSchema: 'Total:long' },
+            { EntityType: 'StoredQueryResult', EntityName: 'Stored', CslOutputSchema: 'At:datetime' },
+            { EntityType: 'Function', EntityName: 'F', CslInputSchema: '(x:long)', Content: '{ T | where Id == x }' },
+            { EntityType: 'EntityGroup', EntityName: 'Group', Content: 'entity_group [T, Ext]' },
+            { EntityType: 'Graph', EntityName: 'G', Content: JSON.stringify({ Definition: { Steps: [
+                { Kind: 'AddNodes', Query: 'N' }, { Kind: 'AddEdges', Query: 'E' },
+            ] } }) },
+        ],
+        materializedViews: [{ Name: 'MV', SourceTable: 'T', Query: 'T | summarize Total=count()' }],
+        graphSnapshots: [{ ModelName: 'G', Snapshots: ['s1'] }],
+    });
+    const entries = [info, databases[1]];
+    await manager.read(snapshot('A', entries), read);
+    await manager.read(snapshot('B', entries), read);
+    const [a, lazy] = globals[0].clusters[0].databases;
+    assert.equal(globals[0].domain, '.example');
+    assert.equal(globals[0].serverKind, 'Engine');
+    assert.equal(a.alternateName, 'Alias');
+    assert.deepEqual(a.tables, [{ name: 'T', columns: [{ name: 'Id', type: 'long' }], description: 'values' }]);
+    assert.deepEqual(a.externalTables[0].columns, [{ name: 'Key', type: 'guid' }]);
+    assert.equal(a.materializedViews[0].query, 'T | summarize Total=count()');
+    assert.deepEqual(a.storedQueryResults[0].columns, [{ name: 'At', type: 'datetime' }]);
+    assert.deepEqual(a.functions[0], { name: 'F', parameters: '(x:long)', body: '{ T | where Id == x }', description: null });
+    assert.deepEqual(a.entityGroups[0].members, ['T', 'Ext']);
+    assert.deepEqual(a.graphModels[0], { name: 'G', nodes: ['N'], edges: ['E'], snapshots: ['s1'] });
+    assert.equal(lazy.isOpen, true);
+    assert.deepEqual(globals[1].clusters[0].databases[0], a);
+    assert.deepEqual(globals[1].clusters[0].databases[1].tables, []);
+});
+
+test('distinguishes equal database names across clusters and replaces refreshed metadata', async t => {
+    const contexts = [];
+    const globals = [];
+    const { manager } = host(t, (_, op, _id, params) => {
+        if (op === 'setGlobals') globals.push(params);
+        if (op === 'setDocumentContext') contexts.push([params.cluster, params.database]);
+    });
+    const a = snapshot('A');
+    const other = { name: 'A', tables: [{ name: 'T', columns: [{ name: 'old', type: 'long' }] }] };
+    const second = { name: 'other.example', databases: [other] };
+    a.schema.clusters.push(second);
+    const b = { ...a, cluster: second.name, database: other };
     await manager.read(a, read);
-    assert.deepEqual(messages.map(([, op]) => op), ['handshake', 'setSchema', 'openDocument', 'getDiagnostics',
-        'getDiagnostics', 'setSchema', 'getDiagnostics', 'closeDocument', 'setSchema', 'openDocument', 'getDiagnostics']);
+    await manager.read(b, read);
+    const refreshed = { name: 'A', tables: [{ name: 'T', columns: [{ name: 'new', type: 'bool' }] }] };
+    await manager.read({
+        ...b, database: refreshed,
+        schema: { ...b.schema, clusters: [a.schema.clusters[0], { ...second, databases: [refreshed] }] },
+    }, read);
+    assert.deepEqual(contexts, [[cluster, 'A'], [second.name, 'A']]);
+    assert.deepEqual(globals.at(-1).clusters[1].databases[0].tables[0].columns, [{ name: 'new', type: 'bool' }]);
+});
+
+test('unsupported metadata never triggers a legacy read', async t => {
+    const { manager, messages } = host(t);
+    const input = snapshot('A');
+    input.schema.serverKind = 'Unsupported';
+    await assert.rejects(manager.read(input, read), /Unsupported Kusto server kind/);
+    const invalid = { name: 'A', tables: [], graphModels: [{ name: 'G', model: '{"Definition":{"Steps":[{"Kind":"Other"}]}}' }] };
+    await assert.rejects(manager.read(snapshot('A', [invalid]), read), /Unsupported graph step/);
+    assert.deepEqual(messages, [[1, 'handshake']]);
+});
+
+test.for(['setGlobals', 'setDocumentContext'])('requires %s before writing globals', async (missing, t) => {
+    const capabilities = ['setGlobals', 'setDocumentContext', 'setSchema'].filter(name => name !== missing);
+    const { manager, messages } = host(t, (worker, op, id) => {
+        if (op === 'handshake') {
+            worker.send({ id, ok: true, result: { protocol: { major: 1, minor: 0 }, capabilities } });
+            return true;
+        }
+    });
+    await assert.rejects(manager.read(snapshot('A'), read), { message: `Kusto worker does not support ${missing}.` });
+    assert.deepEqual(messages, [[1, 'handshake']]);
 });
 
 test('a refused schema cannot publish the previous database; another valid request can proceed', async t => {
     let refuse = false;
     const { manager, messages } = host(t, (worker, op, id) => {
-        if (op === 'setSchema' && refuse) {
+        if (op === 'setGlobals' && refuse) {
             worker.send({ id, ok: false, error: { code: 'schema-error', message: 'bad column' } });
             return true;
         }
@@ -79,8 +176,59 @@ test('a refused schema cannot publish the previous database; another valid reque
     await manager.read(a, read);
     refuse = true;
     await assert.rejects(manager.read(snapshot('B'), read), { code: 'schema-error' });
-    assert.equal(messages.at(-1)[1], 'setSchema');
+    assert.equal(messages.at(-1)[1], 'setGlobals');
     assert.deepEqual(await manager.read(a, read), [{ message: 'A' }]);
+    refuse = false;
+    assert.deepEqual(await manager.read(snapshot('B'), read), [{ message: 'B' }]);
+});
+
+test('a switch while context is pending skips the old read and rebinds unchanged text', async t => {
+    const held = Promise.withResolvers();
+    const { manager, messages } = host(t, (worker, op, id, params) => {
+        if (op === 'setDocumentContext' && params.database === 'A') {
+            held.resolve(() => {
+                worker.contexts.set(params.uri, params.database);
+                worker.send({ id, ok: true, result: { uri: params.uri, version: 1 } });
+            });
+            return true;
+        }
+    });
+    let selected = 'A';
+    const first = manager.read({ ...snapshot('A'), current: () => selected === 'A' }, read);
+    const release = await held.promise;
+    selected = 'B';
+    const second = manager.read(snapshot('B'), read);
+    release();
+    assert.equal(await first, undefined);
+    assert.deepEqual(await second, [{ message: 'B' }]);
+    assert.equal(messages.filter(([, op]) => op === 'getDiagnostics').length, 1);
+    assert.equal(messages.filter(([, op]) => op === 'openDocument').length, 1);
+});
+
+test('a switched document does not publish an old read or reuse an unacknowledged context', async t => {
+    const held = Promise.withResolvers();
+    let rejectContext = true;
+    const { manager, messages } = host(t, (worker, op, id, params) => {
+        if (op === 'getDiagnostics' && worker.contexts.get(params.uri) === 'A') {
+            held.resolve(() => worker.send({ id, ok: true, result: [{ message: 'old A' }] }));
+            return true;
+        }
+        if (op === 'setDocumentContext' && params.database === 'B' && rejectContext) {
+            worker.send({ id, ok: false, error: { code: 'invalid-request', message: 'context refused' } });
+            return true;
+        }
+    });
+    let selected = 'A';
+    const first = manager.read({ ...snapshot('A'), current: () => selected === 'A' }, read);
+    const release = await held.promise;
+    selected = 'B';
+    release();
+    assert.equal(await first, undefined);
+    await assert.rejects(manager.read(snapshot('B'), read), { code: 'invalid-request' });
+    assert.equal(messages.at(-1)[1], 'setDocumentContext');
+    rejectContext = false;
+    assert.deepEqual(await manager.read(snapshot('B'), read), [{ message: 'B' }]);
+    assert.deepEqual(messages.slice(-2), [[1, 'setDocumentContext'], [1, 'getDiagnostics']]);
 });
 
 test('drops an answer after an edit; the next read uses the new version', async t => {
@@ -109,7 +257,8 @@ test('silent write expires without another reader and replays once on a replacem
     assert.equal(workers[0].stopped, true);
     assert.equal(resolveObjectURL(workers[0].url), undefined);
     assert.ok(resolveObjectURL(workers[1].url));
-    assert.deepEqual(messages.slice(-4), [[2, 'handshake'], [2, 'setSchema'], [2, 'openDocument'], [2, 'getDiagnostics']]);
+    assert.deepEqual(messages.slice(-5), [[2, 'handshake'], [2, 'setGlobals'], [2, 'openDocument'],
+        [2, 'setDocumentContext'], [2, 'getDiagnostics']]);
 });
 
 test('cancellation detaches one caller without abandoning an in-flight write', async t => {
@@ -132,7 +281,7 @@ test('cancellation detaches one caller without abandoning an in-flight write', a
     assert.equal(dispose.mock.calls.length, 1);
     release();
     assert.deepEqual(await second, [{ message: 'A' }]);
-    assert.deepEqual(messages.map(([, op]) => op), ['handshake', 'setSchema', 'openDocument', 'getDiagnostics']);
+    assert.deepEqual(messages.map(([, op]) => op), ['handshake', 'setGlobals', 'openDocument', 'setDocumentContext', 'getDiagnostics']);
 });
 
 test('a caller can time out before worker acquisition and cannot publish later', async t => {
@@ -160,7 +309,7 @@ test('recovery has one deadline across startup, replay and retry', async t => {
             return true;
         }
         if (worker.id === 2 && op === 'handshake') vi.advanceTimersByTime(14000);
-        if (worker.id === 2 && op === 'setSchema') {
+        if (worker.id === 2 && op === 'setGlobals') {
             stalled.resolve();
             return true;
         }

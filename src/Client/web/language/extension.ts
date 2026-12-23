@@ -5,8 +5,8 @@ import * as vscode from 'vscode';
 import type { CompletionResult, Diagnostic } from '@kusto/language-service-wasm/protocol';
 import type { LanguageDocument } from '@kusto/language-service-wasm/service';
 import { activate as activateWeb } from '../../extension.web';
-import type { DatabaseInfo } from '../../features/server';
 import { waitForCaller, WebLanguageManager } from './manager';
+import { sameSchema, type WebSchema } from './schema';
 import { startWorker } from './worker';
 
 export { deactivate } from '../../extension.web';
@@ -21,7 +21,8 @@ const kinds: Record<string, vscode.CompletionItemKind> = {
     ScalarPrefix: kind.Operator, ScalarInfix: kind.Operator, RenderChart: kind.Snippet,
     TabularPrefix: kind.Keyword, TabularSuffix: kind.Keyword, QueryPrefix: kind.Keyword,
     CommandPrefix: kind.Keyword, Keyword: kind.Keyword, ScalarType: kind.Keyword,
-    Database: kind.Module, Cluster: kind.Module,
+    Database: kind.Module, Cluster: kind.Module, MaterialiedView: kind.Class,
+    EntityGroup: kind.Class, Graph: kind.Class, StoredQueryResult: kind.Class,
 };
 const severities: Record<string, vscode.DiagnosticSeverity> = {
     Error: vscode.DiagnosticSeverity.Error, Warning: vscode.DiagnosticSeverity.Warning,
@@ -63,17 +64,30 @@ export async function activate(context: vscode.ExtensionContext) {
     const manager = new WebLanguageManager(options => startWorker(worker.toString(), options));
     const markers = vscode.languages.createDiagnosticCollection('kusto');
     const timers = new Map<vscode.TextDocument, ReturnType<typeof setTimeout>>();
-    const disconnected: DatabaseInfo = { name: '', tables: [] };
     let disposed = false;
     const report = (error: unknown) => {
         if (!disposed) outputChannel.appendLine(`Kusto language service: ${String(error)}`);
     };
 
-    function schema(cluster: string, database: string) {
+    function selectedDatabase(cluster: string, database: string) {
         const cached = connections.getDatabaseInfo(cluster, database);
         if (cached?.tables) return cached;
         if (!connections.findServerInfo(cluster)) throw new Error('Select a configured Kusto connection.');
         return connections.getDatabaseSchema(cluster, database);
+    }
+
+    function captureSchema(cluster: string | undefined): WebSchema {
+        const names = new Set(connections.getConfiguredConnections());
+        for (const document of vscode.workspace.textDocuments) {
+            if (document.languageId !== 'kusto') continue;
+            const name = connections.getSavedDocumentConnection(document.uri.toString())?.cluster;
+            if (name) names.add(name);
+        }
+        return {
+            domain: vscode.workspace.getConfiguration('msKustoExplorer').get<string>('defaultDomain', '.kusto.windows.net'),
+            serverKind: cluster ? connections.findServerInfo(cluster)?.serverKind : undefined,
+            clusters: Array.from(names, name => ({ name, databases: connections.getClusterDatabases(name)?.slice() ?? [] })),
+        };
     }
 
     async function read<T>(document: vscode.TextDocument, query: (doc: LanguageDocument, timeoutMs: number) => Promise<T>,
@@ -86,12 +100,15 @@ export async function activate(context: vscode.ExtensionContext) {
         await waitForCaller(token, async active => {
             const current = () => active() && !disposed && !document.isClosed && document.version === version
                 && connections.getSavedDocumentConnection(uri) === connection;
-            const info = cluster && database ? await schema(cluster, database) : disconnected;
+            const info = cluster && database ? await selectedDatabase(cluster, database) : null;
             if (!current()) return;
-            if (!info) throw new Error('Failed to load the selected database schema.');
+            if (info === undefined) throw new Error('Failed to load the selected database schema.');
+            const schema = captureSchema(cluster);
             const valid = () => current() && (!cluster || !database || connections.getDatabaseInfo(cluster, database) === info);
-            const result = await manager.read({ uri, version, database: info, text: () => document.getText(), current: valid }, query);
-            if (result !== undefined && valid()) publish(result);
+            const result = await manager.read({
+                uri, version, schema, cluster: cluster ?? null, database: info, text: () => document.getText(), current: valid,
+            }, query);
+            if (result !== undefined && valid() && sameSchema(schema, captureSchema(cluster))) publish(result);
         }).catch(report);
     }
 
@@ -129,6 +146,9 @@ export async function activate(context: vscode.ExtensionContext) {
         vscode.workspace.onDidOpenTextDocument(schedule),
         vscode.workspace.onDidChangeTextDocument(event => {
             if (event.contentChanges.length) schedule(event.document);
+        }),
+        vscode.workspace.onDidChangeConfiguration(event => {
+            if (event.affectsConfiguration('msKustoExplorer.defaultDomain')) vscode.workspace.textDocuments.forEach(schedule);
         }),
         vscode.workspace.onDidCloseTextDocument(document => {
             if (document.languageId !== 'kusto') return;

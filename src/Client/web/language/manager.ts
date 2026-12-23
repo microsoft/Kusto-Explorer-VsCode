@@ -4,11 +4,11 @@
 import type { LanguageDocument, LanguageService, StartOptions } from '@kusto/language-service-wasm/service';
 import type { CancellationToken, Disposable } from 'vscode';
 import type { DatabaseInfo } from '../../features/server';
+import { globalsFor, sameSchema, type SemanticBinding, type WebSchema } from './schema';
 
-export interface Snapshot {
+export interface Snapshot extends SemanticBinding {
     uri: string;
     version: number;
-    database: DatabaseInfo;
     text(): string;
     current(): boolean;
 }
@@ -42,13 +42,14 @@ export async function waitForCaller<T>(token: CancellationToken | undefined,
     }
 }
 
-/** Protocol 1.0 has one schema per worker. Serialize binding, synchronization
- * and the associated read as a unit, including across different editors. */
+/** Serialize global changes, document binding and reads on the shared worker. */
 export class WebLanguageManager {
     private tail = Promise.resolve();
     private readonly lifetime = new AbortController();
     private service: LanguageService | undefined;
-    private database: DatabaseInfo | undefined;
+    private schema: WebSchema | undefined;
+    private loaded = new Set<DatabaseInfo>();
+    private readonly contexts = new Map<string, { cluster: string | null; database: string | null }>();
     private readonly documents = new Map<string, LanguageDocument>();
     private paused = false;
 
@@ -84,6 +85,7 @@ export class WebLanguageManager {
         return this.enqueue(async () => {
             const doc = this.documents.get(uri);
             this.documents.delete(uri);
+            this.contexts.delete(uri);
             try {
                 await doc?.close({ timeoutMs: operationMs });
             } catch (error) {
@@ -96,6 +98,7 @@ export class WebLanguageManager {
     dispose(): void {
         this.lifetime.abort();
         this.retire();
+        this.loaded.clear();
     }
 
     private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -112,7 +115,8 @@ export class WebLanguageManager {
 
     private retire(): void {
         this.documents.clear();
-        this.database = undefined;
+        this.contexts.clear();
+        this.schema = undefined;
         void this.service?.terminate();
         this.service = undefined;
     }
@@ -133,16 +137,25 @@ export class WebLanguageManager {
         }
         this.service = service;
         if (!snapshot.current()) return;
-        const { database, uri, version } = snapshot;
-        if (this.database !== database) {
-            if (!database.tables) throw new Error('Kusto database schema is unavailable.');
-            const tables = database.tables.map(table => ({
-                name: table.name,
-                columns: (table.columns ?? []).map(({ name, type }) => ({ name, type })),
-            }));
-            await service.setSchema({ name: database.name, tables }, { timeoutMs: remaining() });
+        const { uri, version, cluster, database, schema } = snapshot;
+        for (const capability of ['setGlobals', 'setDocumentContext']) {
+            if (!service.handshake.capabilities.includes(capability)) {
+                throw new Error(`Kusto worker does not support ${capability}.`);
+            }
+        }
+        const selected = schema.clusters.find(c => c.name === cluster);
+        if ((cluster !== null && !selected) || (database && !selected?.databases.includes(database))) {
+            throw new Error('Selected database is not in the current schema.');
+        }
+        if (!this.schema || !sameSchema(this.schema, schema) || (database && !this.loaded.has(database))) {
+            // Promote a selected database only after the whole replacement succeeds.
+            // An unselected or refused database must not poison other documents.
+            const loaded = new Set(schema.clusters.flatMap(c => c.databases.filter(db => this.loaded.has(db))));
+            if (database) loaded.add(database);
+            await service.setGlobals(globalsFor(schema, loaded), { timeoutMs: remaining() });
             if (signal.aborted) return;
-            this.database = database;
+            this.schema = schema;
+            this.loaded = loaded;
         }
         if (!snapshot.current()) return;
         let doc = this.documents.get(uri);
@@ -154,6 +167,14 @@ export class WebLanguageManager {
             await doc.update(snapshot.text(), { version, timeoutMs: remaining() });
         }
         if (signal.aborted || !snapshot.current()) return;
+        const databaseName = database?.name ?? null;
+        const context = this.contexts.get(uri);
+        if (!context || context.cluster !== cluster || context.database !== databaseName) {
+            await doc.setContext(cluster, databaseName, { timeoutMs: remaining() });
+            if (signal.aborted) return;
+            this.contexts.set(uri, { cluster, database: databaseName });
+            if (!snapshot.current()) return;
+        }
         const answer = await query(doc, remaining());
         remaining();
         return !signal.aborted && snapshot.current() ? answer : undefined;
