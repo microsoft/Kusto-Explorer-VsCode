@@ -15,11 +15,13 @@ import type { HistoryEntry } from './historyManager';
 import type { HistoryPanel } from './historyPanel';
 import { formatCfHtml, type ClipboardItem, type IClipboard } from './clipboard';
 import { ENTITY_DEFINITION_SCHEME } from './entityDefinitionProvider';
+import { QueryRunTracker, type QueryRun } from './queryRunTracker';
 import { getQueryLensVisibility } from './queryRangeScope';
 
 const PASTE_KIND = vscode.DocumentDropOrPasteEditKind.Text.append('kusto');
 const QUERY_RUNNING_CONTEXT_KEY = 'msKustoExplorer.queryRunning';
 const MIN_QUERY_RUNNING_INDICATOR_MS = 500;
+const QUERY_CANCELLED_MESSAGE_MS = 5000;
 const CODE_LENS_SCOPE_SETTING = 'editor.showCodeLensForActiveQueryOnly';
 
 /** Query ranges cached for one document version. */
@@ -131,6 +133,7 @@ export class QueryEditor {
     private queryRunningGeneration = 0;
     private queryRangeRunningGeneration = 0;
     private readonly runningQueryRanges = new Map<string, RunningQueryRangeState>();
+    private readonly queryRuns = new QueryRunTracker();
 
     constructor(
         context: vscode.ExtensionContext, 
@@ -160,7 +163,8 @@ export class QueryEditor {
             1
         );
         this.queryRunningStatusBarItem.text = '$(sync~spin) Running Kusto query';
-        this.queryRunningStatusBarItem.tooltip = 'A Kusto query is running';
+        this.queryRunningStatusBarItem.tooltip = 'A Kusto query is running. Click to cancel.';
+        this.queryRunningStatusBarItem.command = 'msKustoExplorer.cancelQuery';
         context.subscriptions.push(this.queryRunningStatusBarItem);
         void vscode.commands.executeCommand('setContext', QUERY_RUNNING_CONTEXT_KEY, false);
 
@@ -239,6 +243,7 @@ export class QueryEditor {
         }
 
         let queryRunIndicator: QueryRunIndicator | undefined;
+        let queryRun: QueryRun | undefined;
         try {
             const uri = editor.document.uri.toString();
             const selection = queryRange ?? {
@@ -255,6 +260,9 @@ export class QueryEditor {
                 return;
             }
 
+            const clientRequestId = createClientRequestId();
+            const run = this.queryRuns.start(clientRequestId, getQueryRangeKey(uri, resolvedRange));
+            queryRun = run;
             queryRunIndicator = await this.beginQueryRun(uri, resolvedRange);
 
             // Extract the query text from the document
@@ -263,20 +271,31 @@ export class QueryEditor {
                 resolvedRange.end.line, resolvedRange.end.character
             ));
 
-            // Get the document's connection (cluster/database)
-            const connection = await this.connections.getDocumentConnection(uri);
+            // Resolving the connection can take a server round trip; a run cancelled meanwhile is never sent.
+            const connectionOutcome = await this.queryRuns.whenCompletedOrCancelled(run, this.connections.getDocumentConnection(uri));
+            if (connectionOutcome.cancelled) {
+                this.showQueryCancelled();
+                return;
+            }
+            const connection = connectionOutcome.value;
 
             // Run the query via server.runQuery (text-based, returns ResultData)
             const executionStartedAt = new Date().toISOString();
             const startedAtMs = Date.now();
-            const clientRequestId = createClientRequestId();
-            const runResult = await vscode.window.withProgress(
+            const outcome = await vscode.window.withProgress(
                 {
                     location: vscode.ProgressLocation.Window,
                     title: 'Running Kusto query...'
                 },
-                () => this.server.runQuery(queryText, connection?.cluster, connection?.database, true, undefined, clientRequestId)
+                () => this.queryRuns.whenCompletedOrCancelled(
+                    run,
+                    this.server.runQuery(queryText, connection?.cluster, connection?.database, true, undefined, clientRequestId))
             );
+            if (outcome.cancelled) {
+                this.showQueryCancelled();
+                return;
+            }
+            const runResult = outcome.value;
             const executionDurationMs = Date.now() - startedAtMs;
 
             // If the result includes a connection string for an unknown cluster, add it as a server
@@ -326,10 +345,36 @@ export class QueryEditor {
         } 
         finally
         {
+            if (queryRun) {
+                this.queryRuns.finish(queryRun);
+            }
             if (queryRunIndicator) {
                 await this.endQueryRun(queryRunIndicator);
             }
         }
+    }
+
+    /**
+     * Cancels the running queries for the query range given by CodeLens arguments,
+     * or all running queries when no range is given (editor title button, status bar, command palette).
+     * The run stops waiting immediately; the server cancels its request and the cluster-side query best-effort.
+     */
+    async cancelQuery(startLine?: number, startChar?: number, endLine?: number, endChar?: number): Promise<void> {
+        const range = rangeFromArgs(startLine, startChar, endLine, endChar);
+        const editor = vscode.window.activeTextEditor;
+        const rangeKey = range && editor ? getQueryRangeKey(editor.document.uri.toString(), range) : undefined;
+
+        const clientRequestIds = this.queryRuns.cancel(rangeKey);
+        const results = await Promise.allSettled(clientRequestIds.map(id => this.server.cancelQuery(id)));
+
+        const errors = results.map(r => r.status === 'rejected' ? String(r.reason) : r.value?.error).filter(e => !!e);
+        if (errors.length > 0) {
+            vscode.window.showWarningMessage(`The query was cancelled, but the cluster may still be running it: ${errors[0]}`);
+        }
+    }
+
+    private showQueryCancelled(): void {
+        vscode.window.setStatusBarMessage('$(circle-slash) Kusto query cancelled', QUERY_CANCELLED_MESSAGE_MS);
     }
 
     private async beginQueryRun(uri: string, range: Range): Promise<QueryRunIndicator> {
@@ -856,12 +901,12 @@ export class KustoCodeLensProvider implements vscode.CodeLensProvider, vscode.Di
     }
 }
 
-/** Builds the Run / Running indicator lens command for a query range. */
+/** Builds the Run / Cancel lens command for a query range. */
 function createRunLensCommand(range: Range, isRunning: boolean): vscode.Command {
     return {
-        title: isRunning ? '$(sync~spin) Running' : '▶ Run',
+        title: isRunning ? '$(sync~spin) Cancel' : '▶ Run',
         command: isRunning ? 'msKustoExplorer.runQuery.running' : 'msKustoExplorer.runQuery',
-        tooltip: isRunning ? 'This Kusto query is running' : 'Run this query',
+        tooltip: isRunning ? 'This Kusto query is running. Click to cancel.' : 'Run this query',
         arguments: [range.start.line, range.start.character, range.end.line, range.end.character]
     };
 }
