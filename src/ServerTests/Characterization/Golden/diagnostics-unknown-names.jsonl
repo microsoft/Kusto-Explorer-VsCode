@@ -1,0 +1,2 @@
+{"range":{"start":{"line":0,"character":20},"end":{"line":0,"character":32}},"severity":1,"code":"KS142","message":"The name 'NoSuchColumn' does not refer to any known column, table, variable or function."}
+{"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":11}},"severity":1,"code":"KS204","message":"The name 'NoSuchTable' does not refer to any known table, tabular variable or function."}

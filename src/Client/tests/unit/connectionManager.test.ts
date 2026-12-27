@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
     ConnectionManager,
     isServer,
@@ -15,6 +15,7 @@ import type {
 } from '../../features/connectionManager';
 import type { Server, DatabaseInfo } from '../../features/server';
 import type * as vscode from 'vscode';
+import { installOfflineServerStubs } from '../integration/offlineServerStubs';
 
 // ─── Mock Helpers ────────────────────────────────────────────────────────────
 
@@ -485,5 +486,63 @@ describe('ConnectionManager', () => {
             const info = mgr.findServerInfo('c.kusto.windows.net');
             expect(info!.displayName).toBeUndefined();
         });
+    });
+});
+
+// ─── Offline Server Stubs (Connections Panel integration tests) ─────────────
+
+describe('installOfflineServerStubs', () => {
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('keeps the connection manager off the server until restored', async () => {
+        vi.useFakeTimers();
+        // The real Server defines its methods on the prototype, so the stubs become own properties.
+        const transport = createMockServer();
+        const server = Object.create(transport) as Server;
+        const stubs = installOfflineServerStubs(server);
+        const mgr = new ConnectionManager(createMockContext(), server);
+
+        expect(await mgr.fetchServerKind('https://fake.kusto.windows.net')).toBe('Engine');
+        await mgr.addServer(makeServer('fake.kusto.windows.net'));
+        await mgr.editServer('fake.kusto.windows.net', 'https://other.kusto.windows.net');
+        await mgr.removeServer('other.kusto.windows.net');
+
+        expect(stubs.serverKindRequests).toEqual(['https://fake.kusto.windows.net']);
+        expect(stubs.publishedConnections).toEqual([
+            ['fake.kusto.windows.net'],
+            ['other.kusto.windows.net'],
+            [],
+        ]);
+
+        stubs.restore();
+        await vi.runAllTimersAsync();
+
+        expect(Object.getOwnPropertyNames(server)).toEqual([]);
+        expect(transport.getServerKind).not.toHaveBeenCalled();
+        expect(transport.sendConnectionsUpdated).not.toHaveBeenCalled();
+    });
+
+    it('restores existing own methods exactly', () => {
+        const server = createMockServer();
+        const before = Object.getOwnPropertyDescriptors(server);
+
+        const stubs = installOfflineServerStubs(server);
+        expect(stubs.isInstalledOn(server)).toBe(true);
+
+        stubs.restore();
+        stubs.restore();
+        expect(Object.getOwnPropertyDescriptors(server)).toEqual(before);
+        expect(stubs.isInstalledOn(server)).toBe(false);
+    });
+
+    it('undoes a partial install when a method cannot be replaced', () => {
+        const server = createMockServer();
+        Object.defineProperty(server, 'sendConnectionsUpdated', { value: vi.fn(), writable: false, configurable: false });
+        const before = Object.getOwnPropertyDescriptors(server);
+
+        expect(() => installOfflineServerStubs(server)).toThrow(TypeError);
+        expect(Object.getOwnPropertyDescriptors(server)).toEqual(before);
     });
 });

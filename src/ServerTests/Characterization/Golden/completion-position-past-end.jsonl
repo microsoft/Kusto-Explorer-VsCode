@@ -1,0 +1,23 @@
+{"label":"StormEvents","kind":7,"sortText":"043_stormevents","filterText":"StormEvents","insertText":"StormEvents"}
+{"label":"T","kind":7,"sortText":"043_t","filterText":"T","insertText":"T"}
+{"label":"cluster(name)","kind":3,"sortText":"073_cluster","filterText":"cluster","insertText":"cluster($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"database([name])","kind":3,"sortText":"073_database","filterText":"database","insertText":"database($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"entity_group(name)","kind":3,"sortText":"073_entity_group","filterText":"entity_group","insertText":"entity_group($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"external_table(name, [mapping])","kind":3,"sortText":"073_external_table","filterText":"external_table","insertText":"external_table($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"graph(name, [snapshot])","kind":3,"sortText":"073_graph","filterText":"graph","insertText":"graph($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"materialized_view(name, [max_age])","kind":3,"sortText":"073_materialized_view","filterText":"materialized_view","insertText":"materialized_view($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"MyFunc(x)","kind":2,"sortText":"073_myfunc","filterText":"MyFunc","insertText":"MyFunc($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"stored_query_result(name)","kind":3,"sortText":"073_stored_query_result","filterText":"stored_query_result","insertText":"stored_query_result($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"table(name, [query_data_scope])","kind":3,"sortText":"073_table","filterText":"table","insertText":"table($0)","insertTextFormat":2,"command":{"title":"Trigger Suggest","command":"editor.action.triggerSuggest"}}
+{"label":"macro-expand","kind":14,"sortText":"082_macro-expand","filterText":"macro-expand","insertText":"macro-expand"}
+{"label":"datatable","kind":14,"sortText":"083_datatable","filterText":"datatable","insertText":"datatable"}
+{"label":"externaldata","kind":14,"sortText":"083_externaldata","filterText":"externaldata","insertText":"externaldata"}
+{"label":"find","kind":14,"sortText":"083_find","filterText":"find","insertText":"find"}
+{"label":"inline_external_table","kind":14,"sortText":"083_inline_external_table","filterText":"inline_external_table","insertText":"inline_external_table"}
+{"label":"let","kind":14,"sortText":"083_let","filterText":"let","insertText":"let"}
+{"label":"print","kind":14,"sortText":"083_print","filterText":"print","insertText":"print"}
+{"label":"range","kind":14,"sortText":"083_range","filterText":"range","insertText":"range"}
+{"label":"search","kind":14,"sortText":"083_search","filterText":"search","insertText":"search"}
+{"label":"set","kind":14,"sortText":"083_set","filterText":"set","insertText":"set"}
+{"label":"union","kind":14,"sortText":"083_union","filterText":"union","insertText":"union"}
+{"label":"evaluate","kind":14,"sortText":"084_evaluate","filterText":"evaluate","insertText":"evaluate"}
